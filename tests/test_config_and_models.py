@@ -156,6 +156,13 @@ class TestConfigAndModels(unittest.TestCase):
         with self.assertRaises(ConfigError):
             self._load_modified_yaml("max_wait_sec: 90.0", "max_wait_sec: .inf")
 
+    def test_reject_malformed_yaml_via_safe_load(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_yaml = Path(tmp) / "malformed.yaml"
+            bad_yaml.write_text("system:\n  device: [unclosed\n", encoding="utf-8")
+            with self.assertRaises(ConfigError):
+                load_config(bad_yaml)
+
     def test_lane_observation_distinguishes_wait_travel_counts_and_provenance(self) -> None:
         obs = LaneObservation(
             lane_id="N",

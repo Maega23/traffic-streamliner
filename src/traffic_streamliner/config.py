@@ -6,12 +6,9 @@ from dataclasses import dataclass
 import json
 import math
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set
 
-try:
-    import yaml  # type: ignore
-except ImportError:  # pragma: no cover - removed in Phase 2 once PyYAML is installed
-    yaml = None
+import yaml
 
 from traffic_streamliner.core.models import (
     Approach,
@@ -30,76 +27,15 @@ class ConfigError(ValueError):
     """Raised when a configuration file is missing or contains invalid parameters."""
 
 
-def _parse_scalar(raw: str) -> Any:
-    """Parse a scalar YAML token (temporary Phase 1 bootstrap helper)."""
-    value = raw.strip()
-    if not value:
-        return ""
-    if (value.startswith('"') and value.endswith('"')) or (
-        value.startswith("'") and value.endswith("'")
-    ):
-        return value[1:-1]
-    lower = value.lower()
-    if lower == "true":
-        return True
-    if lower == "false":
-        return False
-    if lower in {"null", "none", "~"}:
-        return None
-    if value.startswith("[") and value.endswith("]"):
-        inner = value[1:-1].strip()
-        if not inner:
-            return []
-        return [_parse_scalar(item) for item in inner.split(",")]
-    try:
-        if "." in value or "e" in lower:
-            return float(value)
-        return int(value)
-    except ValueError:
-        return value
-
-
-def _fallback_yaml_load(text: str) -> Dict[str, Any]:
-    """Minimal YAML subset parser used strictly prior to Phase 2 PyYAML install."""
-    root: Dict[str, Any] = {}
-    stack: List[Tuple[int, Dict[str, Any]]] = [(-1, root)]
-
-    for raw_line in text.splitlines():
-        stripped = raw_line.split("#", 1)[0].rstrip()
-        if not stripped.strip():
-            continue
-        indent = len(stripped) - len(stripped.lstrip(" "))
-        content = stripped.strip()
-        if ":" not in content:
-            raise ConfigError(f"Invalid YAML syntax on line: {raw_line}")
-        key_part, _, val_part = content.partition(":")
-        key = key_part.strip().strip('"').strip("'")
-
-        while len(stack) > 1 and indent <= stack[-1][0]:
-            stack.pop()
-        parent = stack[-1][1]
-
-        if val_part.strip() == "":
-            child: Dict[str, Any] = {}
-            parent[key] = child
-            stack.append((indent, child))
-        else:
-            parent[key] = _parse_scalar(val_part)
-    return root
-
-
 def load_raw_yaml(path: Path) -> Dict[str, Any]:
-    """Load a YAML file using PyYAML if available, or the Phase 1 subset parser."""
+    """Load a YAML file using PyYAML's safe_load with explicit error handling."""
     if not path.exists():
         raise ConfigError(f"Configuration file not found: {path}")
     text = path.read_text(encoding="utf-8")
-    if yaml is not None:
-        try:
-            data = yaml.safe_load(text)
-        except yaml.YAMLError as exc:
-            raise ConfigError(f"Malformed YAML in {path}: {exc}") from exc
-    else:
-        data = _fallback_yaml_load(text)
+    try:
+        data = yaml.safe_load(text)
+    except yaml.YAMLError as exc:
+        raise ConfigError(f"Malformed YAML in {path}: {exc}") from exc
     if not isinstance(data, dict):
         raise ConfigError(f"Configuration root must be a mapping in {path}")
     return data
