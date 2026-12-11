@@ -13,9 +13,9 @@ import numpy as np
 
 from traffic_streamliner.config import LaneAnalysisConfig, load_json_file
 from traffic_streamliner.core.models import (
-    AnchorPoint,
     Approach,
     LaneObservation,
+    LaneRole,
     LaneState,
     MetricPrecision,
     SourceType,
@@ -32,7 +32,7 @@ class LaneConfigError(ValueError):
 
 @dataclass(frozen=True)
 class LaneDefinition:
-    """Validated geometric definition of a single monitored traffic lane."""
+    """Validated geometric and operational definition of a monitored traffic lane."""
 
     lane_id: str
     approach: str
@@ -42,6 +42,11 @@ class LaneDefinition:
     centroid_xy: Tuple[float, float]
     forward_unit: Tuple[float, float]
     polygon_np: np.ndarray = field(repr=False, compare=False)
+    lane_role: LaneRole = LaneRole.INCOMING
+    scheduling_eligible: bool = True
+    observation_available: bool = True
+    queue_polygon: Optional[Tuple[Tuple[float, float], ...]] = None
+    queue_polygon_np: Optional[np.ndarray] = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -85,7 +90,9 @@ class _TrackMotionState:
     last_anchor_xy: Tuple[float, float]
     current_lane_id: Optional[str]
     history: Deque[Tuple[float, Tuple[float, float]]]
-    stationary_since_ts: Optional[float] = None
+    verified_stationary_sec: float = 0.0
+    stationary_started_ts: Optional[float] = None
+    seen_in_prev_update: bool = True
     speed_px_per_sec: float = 0.0
     seen_in_lanes: Set[str] = field(default_factory=set)
     discharged_lanes: Set[str] = field(default_factory=set)
@@ -231,6 +238,33 @@ def load_lane_roi_config(
                 f"Lane '{lane_id}' has invalid approach '{approach}'; allowed: {sorted(VALID_APPROACHES)}"
             )
 
+        raw_role = str(item.get("lane_role", LaneRole.INCOMING.value)).strip()
+        try:
+            lane_role = LaneRole(raw_role)
+        except ValueError as exc:
+            raise LaneConfigError(
+                f"Lane '{lane_id}' has invalid lane_role '{raw_role}'; "
+                f"allowed: {[r.value for r in LaneRole]}"
+            ) from exc
+
+        default_eligible = lane_role == LaneRole.INCOMING
+        raw_eligible = item.get("scheduling_eligible", default_eligible)
+        if not isinstance(raw_eligible, bool):
+            raise LaneConfigError(
+                f"Lane '{lane_id}' scheduling_eligible must be boolean, got {raw_eligible!r}"
+            )
+        if lane_role != LaneRole.INCOMING and raw_eligible:
+            raise LaneConfigError(
+                f"Lane '{lane_id}' with role '{lane_role.value}' cannot be scheduling_eligible=true"
+            )
+        scheduling_eligible = raw_eligible and (lane_role == LaneRole.INCOMING)
+
+        raw_obs_avail = item.get("observation_available", True)
+        if not isinstance(raw_obs_avail, bool):
+            raise LaneConfigError(
+                f"Lane '{lane_id}' observation_available must be boolean, got {raw_obs_avail!r}"
+            )
+
         cap_raw = item.get("capacity_pcu")
         if isinstance(cap_raw, bool) or not isinstance(cap_raw, (int, float)):
             raise LaneConfigError(f"Lane '{lane_id}' capacity_pcu must be numeric, got {cap_raw!r}")
@@ -247,6 +281,22 @@ def load_lane_roi_config(
         )
         if _polygon_area(polygon) <= 1e-3:
             raise LaneConfigError(f"Lane '{lane_id}' polygon has degenerate zero area")
+
+        q_poly: Optional[Tuple[Tuple[float, float], ...]] = None
+        q_poly_np: Optional[np.ndarray] = None
+        if "queue_polygon" in item and item["queue_polygon"] is not None:
+            q_raw = item["queue_polygon"]
+            if not isinstance(q_raw, list) or len(q_raw) < 3:
+                raise LaneConfigError(
+                    f"Lane '{lane_id}' queue_polygon must have at least 3 vertices"
+                )
+            q_poly = tuple(
+                _validate_point(pt, f"lanes.{lane_id}.queue_polygon[{i}]", fw, fh)
+                for i, pt in enumerate(q_raw)
+            )
+            if _polygon_area(q_poly) <= 1e-3:
+                raise LaneConfigError(f"Lane '{lane_id}' queue_polygon has degenerate zero area")
+            q_poly_np = np.array(q_poly, dtype=np.int32).reshape((-1, 1, 2))
 
         stop_raw = item.get("stop_line")
         if not isinstance(stop_raw, list) or len(stop_raw) != 2:
@@ -293,6 +343,11 @@ def load_lane_roi_config(
             centroid_xy=centroid,
             forward_unit=forward_unit,
             polygon_np=poly_np,
+            lane_role=lane_role,
+            scheduling_eligible=scheduling_eligible,
+            observation_available=raw_obs_avail,
+            queue_polygon=q_poly,
+            queue_polygon_np=q_poly_np,
         )
         masks[lane_id] = mask
 
@@ -322,11 +377,14 @@ def load_lane_roi_config(
 class LaneAnalyzer:
     """Assigns vehicles to lanes, estimates queue dwell times, and counts stop-line crossings.
 
-    Limitations of pixel-space motion estimation:
-    - Pixel velocity (`px/s`) is uncalibrated and varies with camera height, lens FOV,
-      and perspective foreshortening; thresholds must be tuned per camera setup.
-    - Video-derived waiting times and cumulative counts are estimates sensitive to
-      occlusions, missed detections, and ByteTrack ID switches.
+    Key design guarantees:
+    - Extended queue support: evaluates stationary speed across the configured `queue_polygon`
+      (or within `queue_max_distance_px` of stop line, or the entire lane polygon by default)
+      without requiring vehicles to touch the stop line.
+    - Explicit occlusion & gap handling: unobserved intervals never accrue verified stationary
+      duration. Short gaps (`<= max_occlusion_gap_sec`) preserve previously verified dwell if
+      displacement stays below threshold; long gaps (`> max_occlusion_gap_sec`) reset dwell.
+    - Lane roles: propagates `lane_role`, `scheduling_eligible`, and `observation_available`.
     """
 
     def __init__(
@@ -353,13 +411,7 @@ class LaneAnalyzer:
         self._lane_discharged_ids.clear()
 
     def assign_lane(self, anchor_xy: Tuple[float, float]) -> Optional[str]:
-        """Deterministically assign an anchor point to at most one lane polygon.
-
-        Rule: evaluates point-in-polygon across sorted lane IDs. If zero lanes
-        contain the point, returns None. If multiple match (only possible when
-        `max_lane_overlap_ratio > 0`), picks the lane whose centroid is closest,
-        breaking exact distance ties by sorted `lane_id`.
-        """
+        """Deterministically assign an anchor point to at most one lane polygon."""
         candidates: List[Tuple[float, str]] = []
         for lane_id in self._sorted_lane_ids:
             lane = self._roi.lanes[lane_id]
@@ -376,6 +428,15 @@ class LaneAnalyzer:
         candidates.sort(key=lambda item: (item[0], item[1]))
         return candidates[0][1]
 
+    def _in_queue_zone(self, lane: LaneDefinition, anchor_xy: Tuple[float, float]) -> bool:
+        """Return True if the anchor lies within the lane's queue-eligible region."""
+        if lane.queue_polygon_np is not None:
+            return cv2.pointPolygonTest(lane.queue_polygon_np, anchor_xy, False) >= 0.0
+        if self._cfg.queue_max_distance_px is not None:
+            dist = _point_to_segment_distance(anchor_xy, lane.stop_line[0], lane.stop_line[1])
+            return dist <= self._cfg.queue_max_distance_px
+        return True
+
     def _check_stop_line_crossing(
         self,
         lane: LaneDefinition,
@@ -389,7 +450,6 @@ class LaneAnalyzer:
         if step_dist <= 1e-4:
             return False
 
-        # Directional check: vehicle must advance in the lane's forward discharge vector
         forward_dot = dx * lane.forward_unit[0] + dy * lane.forward_unit[1]
         if forward_dot <= 0.0:
             return False
@@ -398,8 +458,6 @@ class LaneAnalyzer:
         if _segments_intersect(prev_pt, curr_pt, s1, s2):
             return True
 
-        # Also support crossing the stop-line hyperplane within proximity margin when
-        # a fast vehicle steps slightly past the finite stop-line endpoints
         stop_mid = ((s1[0] + s2[0]) / 2.0, (s1[1] + s2[1]) / 2.0)
         prev_signed = (
             (prev_pt[0] - stop_mid[0]) * lane.forward_unit[0]
@@ -424,7 +482,7 @@ class LaneAnalyzer:
         timestamp_sec: float,
     ) -> LaneFrameAnalysis:
         """Process one timestamp's VehicleDetections and emit per-lane LaneObservations."""
-        # 1. Expire stale tracks that exceeded track_expiry_sec
+        # 1. Expire stale tracks exceeding track_expiry_sec
         expired_ids = [
             tid
             for tid, st in self._active_tracks.items()
@@ -450,8 +508,10 @@ class LaneAnalyzer:
         for det in detections:
             anchor = det.anchor_xy(self._cfg.anchor_point)
             lane_id = self.assign_lane(anchor)
+            # If assigned to a lane marked observation_available=False, ignore observations
+            if lane_id is not None and not self._roi.lanes[lane_id].observation_available:
+                lane_id = None
 
-            # Untracked detections contribute only to current occupancy, never unique/queue/discharge
             if det.track_id is None:
                 if lane_id is not None:
                     occupancy_counts[lane_id] += 1
@@ -470,7 +530,6 @@ class LaneAnalyzer:
                 continue
 
             tid = det.track_id
-            # Guard against duplicate track IDs within the same frame
             if tid in seen_track_ids_this_frame:
                 continue
             seen_track_ids_this_frame.add(tid)
@@ -484,7 +543,9 @@ class LaneAnalyzer:
                     last_anchor_xy=anchor,
                     current_lane_id=lane_id,
                     history=deque([(timestamp_sec, anchor)], maxlen=self._cfg.track_history_size),
-                    stationary_since_ts=timestamp_sec if lane_id is not None else None,
+                    verified_stationary_sec=0.0,
+                    stationary_started_ts=timestamp_sec if lane_id is not None else None,
+                    seen_in_prev_update=True,
                     speed_px_per_sec=0.0,
                 )
                 self._active_tracks[tid] = state
@@ -498,7 +559,7 @@ class LaneAnalyzer:
                 state.speed_px_per_sec = speed
                 state.history.append((timestamp_sec, anchor))
 
-                # Check directional stop-line crossing for the lane the vehicle is in or just exited
+                # Directional stop-line crossing check (for incoming/outgoing transition)
                 candidate_lane_ids = []
                 if prev_lane_id is not None:
                     candidate_lane_ids.append(prev_lane_id)
@@ -514,20 +575,37 @@ class LaneAnalyzer:
                         self._lane_discharged_ids[cand_lid].add(tid)
                         crossed_now = True
 
-                # Update stationary / queue dwell state
+                # Queue / stationary verification with explicit short & long gap handling
                 if lane_id is None:
-                    state.stationary_since_ts = None
-                elif lane_id != prev_lane_id:
-                    # Lane transition resets dwell timer unless already stationary in new lane
-                    state.stationary_since_ts = (
-                        timestamp_sec if speed <= self._cfg.stationary_speed_px_per_sec else None
-                    )
+                    state.verified_stationary_sec = 0.0
+                    state.stationary_started_ts = None
                 else:
-                    if speed <= self._cfg.stationary_speed_px_per_sec:
-                        if state.stationary_since_ts is None:
-                            state.stationary_since_ts = timestamp_sec
+                    lane_def = self._roi.lanes[lane_id]
+                    in_q_zone = self._in_queue_zone(lane_def, anchor)
+                    is_slow = speed <= self._cfg.stationary_speed_px_per_sec
+
+                    if lane_id != prev_lane_id or not in_q_zone or not is_slow:
+                        state.verified_stationary_sec = 0.0
+                        state.stationary_started_ts = timestamp_sec if (in_q_zone and is_slow) else None
+                    elif not state.seen_in_prev_update:
+                        # Returned after missing frame(s): never treat unobserved dt as verified stationary time
+                        if dt > self._cfg.max_occlusion_gap_sec + 1e-6:
+                            # Long gap: reset continuity
+                            state.verified_stationary_sec = 0.0
+                            state.stationary_started_ts = timestamp_sec
+                        else:
+                            # Short gap: keep prior verified_stationary_sec unchanged
+                            if state.stationary_started_ts is None:
+                                state.stationary_started_ts = timestamp_sec
                     else:
-                        state.stationary_since_ts = None
+                        # Consecutive observation: add observed dt to verified stationary time
+                        if dt > self._cfg.max_occlusion_gap_sec + 1e-6:
+                            state.verified_stationary_sec = 0.0
+                            state.stationary_started_ts = timestamp_sec
+                        else:
+                            state.verified_stationary_sec += dt
+                            if state.stationary_started_ts is None:
+                                state.stationary_started_ts = timestamp_sec
 
                 state.last_seen_ts = timestamp_sec
                 state.last_anchor_xy = anchor
@@ -542,17 +620,17 @@ class LaneAnalyzer:
                     state.seen_in_lanes.add(lane_id)
                     self._lane_cumulative_ids[lane_id].add(tid)
 
-                if state.stationary_since_ts is not None:
-                    dwell = max(0.0, timestamp_sec - state.stationary_since_ts)
-                    if dwell >= self._cfg.min_stationary_sec:
-                        is_queued = True
-                        queued_wait = dwell
-                        queued_counts[lane_id] += 1
-                        queued_by_type[lane_id][det.vehicle_type] += 1
-                        queued_waits[lane_id].append(dwell)
+                if state.verified_stationary_sec + 1e-6 >= self._cfg.min_stationary_sec:
+                    is_queued = True
+                    queued_wait = state.verified_stationary_sec
+                    queued_counts[lane_id] += 1
+                    queued_by_type[lane_id][det.vehicle_type] += 1
+                    queued_waits[lane_id].append(queued_wait)
+                    start_ts = state.stationary_started_ts
+                    if start_ts is not None:
                         cur_oldest = oldest_queued_ts[lane_id]
-                        if cur_oldest is None or state.stationary_since_ts < cur_oldest:
-                            oldest_queued_ts[lane_id] = state.stationary_since_ts
+                        if cur_oldest is None or start_ts < cur_oldest:
+                            oldest_queued_ts[lane_id] = start_ts
 
             assignments.append(
                 LaneAssignment(
@@ -566,6 +644,10 @@ class LaneAnalyzer:
                 )
             )
 
+        # Mark active tracks absent in this frame so next return knows an occlusion gap occurred
+        for tid, st in self._active_tracks.items():
+            st.seen_in_prev_update = tid in seen_track_ids_this_frame
+
         observations: Dict[str, LaneObservation] = {}
         for lane_id in self._sorted_lane_ids:
             lane = self._roi.lanes[lane_id]
@@ -577,15 +659,18 @@ class LaneAnalyzer:
                 timestamp_sec=timestamp_sec,
                 source_type=SourceType.VIDEO,
                 metric_precision=MetricPrecision.ESTIMATED,
-                current_occupancy_count=occupancy_counts.get(lane_id, 0),
-                queued_count=queued_counts.get(lane_id, 0),
-                cumulative_count=len(self._lane_cumulative_ids.get(lane_id, set())),
-                discharged_count=len(self._lane_discharged_ids.get(lane_id, set())),
+                current_occupancy_count=occupancy_counts.get(lane_id, 0) if lane.observation_available else 0,
+                queued_count=queued_counts.get(lane_id, 0) if lane.observation_available else 0,
+                cumulative_count=len(self._lane_cumulative_ids.get(lane_id, set())) if lane.observation_available else 0,
+                discharged_count=len(self._lane_discharged_ids.get(lane_id, set())) if lane.observation_available else 0,
                 vehicle_counts_by_type=dict(occupancy_by_type[lane_id]),
                 queued_counts_by_type=dict(queued_by_type[lane_id]),
                 oldest_queued_arrival_sec=oldest_queued_ts[lane_id],
                 estimated_wait_sec=avg_est_wait,
                 capacity_pcu=lane.capacity_pcu,
+                lane_role=lane.lane_role,
+                scheduling_eligible=lane.scheduling_eligible,
+                observation_available=lane.observation_available,
             )
 
         return LaneFrameAnalysis(
@@ -602,14 +687,16 @@ def annotate_lane_analysis(
     analysis: LaneFrameAnalysis,
     lane_states: Optional[Dict[str, LaneState]] = None,
 ) -> np.ndarray:
-    """Overlay lane ROI polygons, stop lines, vehicle lane tags, and density stats."""
+    """Overlay lane ROI polygons, roles, stop lines, vehicle tags, and density stats."""
     canvas = frame.copy()
     overlay = canvas.copy()
 
-    # Draw semi-transparent lane polygons
     for lane_id, lane in roi_config.lanes.items():
         state = lane_states.get(lane_id) if lane_states else None
-        if state is None:
+        if not lane.observation_available:
+            fill_color = (80, 80, 80)
+            border_color = (160, 160, 160)
+        elif state is None:
             fill_color = (90, 90, 90)
             border_color = (200, 200, 200)
         elif state.congestion_level.value == "high":
@@ -625,7 +712,9 @@ def annotate_lane_analysis(
         cv2.fillPoly(overlay, [lane.polygon_np], fill_color)
         cv2.polylines(canvas, [lane.polygon_np], isClosed=True, color=border_color, thickness=2)
 
-        # Draw stop line + discharge arrow
+        if lane.queue_polygon_np is not None:
+            cv2.polylines(canvas, [lane.queue_polygon_np], isClosed=True, color=(255, 200, 0), thickness=1)
+
         s1 = (int(round(lane.stop_line[0][0])), int(round(lane.stop_line[0][1])))
         s2 = (int(round(lane.stop_line[1][0])), int(round(lane.stop_line[1][1])))
         cv2.line(canvas, s1, s2, (0, 255, 255), 3)
@@ -640,7 +729,6 @@ def annotate_lane_analysis(
 
     frame_h, frame_w = canvas.shape[:2]
 
-    # Annotate per-vehicle anchor points & lane assignment
     for item in analysis.assignments:
         ax = max(0, min(int(round(item.anchor_xy[0])), frame_w - 1))
         ay = max(0, min(int(round(item.anchor_xy[1])), frame_h - 1))
@@ -657,16 +745,7 @@ def annotate_lane_analysis(
                 tag += " +PASS"
             tx = max(4, min(ax + 6, frame_w - 110))
             ty = max(18, min(ay - 4, frame_h - 6))
-            cv2.putText(
-                canvas,
-                tag,
-                (tx, ty),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.40,
-                (255, 255, 255),
-                2,
-                cv2.LINE_AA,
-            )
+            cv2.putText(canvas, tag, (tx, ty), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (255, 255, 255), 2, cv2.LINE_AA)
             cv2.putText(
                 canvas,
                 tag,
@@ -678,24 +757,28 @@ def annotate_lane_analysis(
                 cv2.LINE_AA,
             )
 
-    # Compact per-lane metrics panel at bottom-left
     sorted_ids = sorted(roi_config.lanes.keys())
     panel_h = 18 * len(sorted_ids) + 12
     panel_y1 = max(34, frame_h - panel_h - 6)
-    cv2.rectangle(canvas, (4, panel_y1), (min(frame_w - 4, 415), frame_h - 4), (18, 18, 18), -1)
+    cv2.rectangle(canvas, (4, panel_y1), (min(frame_w - 4, 470), frame_h - 4), (18, 18, 18), -1)
 
     for idx, lid in enumerate(sorted_ids):
         obs = analysis.observations[lid]
         st = lane_states.get(lid) if lane_states else None
-        if st is not None:
+        role_tag = "IN" if obs.lane_role == LaneRole.INCOMING else (
+            "OUT" if obs.lane_role == LaneRole.OUTGOING else "MON"
+        )
+        if not obs.observation_available:
+            line = f"{lid}({obs.approach}/{role_tag}): UNAVAILABLE"
+        elif st is not None:
             line = (
-                f"{lid}({obs.approach}): occ={obs.current_occupancy_count} q={obs.queued_count} "
+                f"{lid}({obs.approach}/{role_tag}): occ={obs.current_occupancy_count} q={obs.queued_count} "
                 f"cum={obs.cumulative_count} out={obs.discharged_count} "
                 f"PCU={st.pcu_load:.1f} d={st.density_score:.2f}[{st.congestion_level.value}]"
             )
         else:
             line = (
-                f"{lid}({obs.approach}): occ={obs.current_occupancy_count} q={obs.queued_count} "
+                f"{lid}({obs.approach}/{role_tag}): occ={obs.current_occupancy_count} q={obs.queued_count} "
                 f"cum={obs.cumulative_count} out={obs.discharged_count}"
             )
         cv2.putText(
@@ -703,7 +786,7 @@ def annotate_lane_analysis(
             line,
             (10, panel_y1 + 16 + idx * 18),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.39,
+            0.38,
             (235, 235, 235),
             1,
             cv2.LINE_AA,

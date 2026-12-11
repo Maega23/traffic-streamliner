@@ -12,6 +12,7 @@ import pytest
 from traffic_streamliner.config import load_config
 from traffic_streamliner.core.models import (
     AnchorPoint,
+    LaneRole,
     MetricPrecision,
     SourceType,
     VehicleDetection,
@@ -225,9 +226,11 @@ def test_lane_transition_untracked_and_track_expiry() -> None:
     assert out1.observations["W"].current_occupancy_count == 0
     assert out1.expired_track_ids == []  # 1.2s <= track_expiry_sec=2.0
 
-    # t=1.8: Track 5 reappears stationary at (121, 185) -> preserved dwell >= 1.0s!
+    # t=1.8: Track 5 reappears after 1.8s gap (> max_occlusion_gap_sec=1.0s): unobserved time
+    # must NOT count as continuously verified stationary time!
     out2 = analyzer.update([_make_det(5, 121, 185)], timestamp_sec=1.8)
-    assert out2.observations["W"].queued_count == 1
+    assert out2.observations["W"].queued_count == 0
+    assert out2.observations["W"].current_occupancy_count == 1
 
     # t=2.2: Track 5 transitions to N (290, 80) well above W's stop line (y=150..220) -> no false discharge on W
     out3 = analyzer.update([_make_det(5, 290, 80)], timestamp_sec=2.2)
@@ -256,3 +259,95 @@ def test_empty_lanes_and_annotation_output() -> None:
     assert annotated.shape == frame.shape
     assert np.any(annotated != frame)
     assert np.all(frame == 0)
+
+
+def test_lane_roles_and_chiangmai_config_eligibility(tmp_path: Path) -> None:
+    cm_roi = load_lane_roi_config(PROJECT_ROOT / "configs" / "lanes_intersection_chiangmai.json")
+    assert cm_roi.lanes["NORTH_IN"].lane_role == LaneRole.INCOMING
+    assert cm_roi.lanes["NORTH_IN"].scheduling_eligible is True
+    assert cm_roi.lanes["SOUTH_OUT"].lane_role == LaneRole.OUTGOING
+    assert cm_roi.lanes["SOUTH_OUT"].scheduling_eligible is False
+    assert cm_roi.lanes["WEST_SIDE"].lane_role == LaneRole.MONITORING_ONLY
+    assert cm_roi.lanes["WEST_SIDE"].scheduling_eligible is False
+    assert cm_roi.lanes["WEST_SIDE"].observation_available is False
+
+    # Reject scheduling_eligible=True on outgoing lane
+    bad_json = {
+        "frame_width": 640,
+        "frame_height": 360,
+        "lanes": {
+            "OUT_LANE": {
+                "approach": "S",
+                "lane_role": "outgoing",
+                "scheduling_eligible": True,
+                "capacity_pcu": 10.0,
+                "polygon": [[330, 210], [410, 210], [410, 350], [330, 350]],
+                "stop_line": [[330, 215], [410, 215]],
+            }
+        },
+    }
+    p = tmp_path / "bad_role.json"
+    p.write_text(json.dumps(bad_json), encoding="utf-8")
+    with pytest.raises(LaneConfigError, match="scheduling_eligible"):
+        load_lane_roi_config(p)
+
+
+def test_extended_queue_far_from_stop_line_and_queue_polygon(tmp_path: Path) -> None:
+    # Lane N in lanes_sample.json is y=[10..150], stop_line y=145.
+    # Vehicle at y=25 is 120 px upstream from stop line (extended queue!).
+    roi = load_lane_roi_config(PROJECT_ROOT / "configs" / "lanes_sample.json")
+    cfg = replace(
+        load_config().vision.lane_analysis,
+        anchor_point=AnchorPoint.CENTER,
+        min_stationary_sec=1.0,
+        queue_max_distance_px=None,  # Entire lane polygon eligible for queue
+    )
+    analyzer = LaneAnalyzer(roi, cfg)
+    analyzer.update([_make_det(1, 290, 25)], 0.0)
+    analyzer.update([_make_det(1, 290, 25)], 0.5)
+    out = analyzer.update([_make_det(1, 290, 25)], 1.0)
+    assert out.observations["N"].queued_count == 1
+
+    # Restricting queue_max_distance_px=40.0 excludes y=25 (120px away) while keeping y=120 (25px away)
+    analyzer_near = LaneAnalyzer(roi, replace(cfg, queue_max_distance_px=40.0))
+    analyzer_near.update([_make_det(1, 290, 25), _make_det(2, 290, 120)], 0.0)
+    analyzer_near.update([_make_det(1, 290, 25), _make_det(2, 290, 120)], 0.5)
+    out_near = analyzer_near.update([_make_det(1, 290, 25), _make_det(2, 290, 120)], 1.0)
+    assert out_near.observations["N"].current_occupancy_count == 2
+    assert out_near.observations["N"].queued_count == 1  # only track 2 within 40 px
+
+
+def test_short_and_long_observation_gaps_for_queue_continuity() -> None:
+    roi = load_lane_roi_config(PROJECT_ROOT / "configs" / "lanes_sample.json")
+    cfg = replace(
+        load_config().vision.lane_analysis,
+        anchor_point=AnchorPoint.CENTER,
+        stationary_speed_px_per_sec=10.0,
+        min_stationary_sec=1.5,
+        max_occlusion_gap_sec=1.0,
+        track_expiry_sec=3.0,
+    )
+    analyzer = LaneAnalyzer(roi, cfg)
+
+    # Observed stationary t=0.0 -> 0.5 -> 1.0 => verified_stationary_sec = 1.0s (< 1.5s)
+    analyzer.update([_make_det(7, 290, 80)], 0.0)
+    analyzer.update([_make_det(7, 290, 80)], 0.5)
+    out_1 = analyzer.update([_make_det(7, 290, 80)], 1.0)
+    assert out_1.observations["N"].queued_count == 0
+
+    # Short observation gap: missing at t=1.4, returns stationary at t=1.8 (gap=0.8s <= 1.0s)
+    analyzer.update([], 1.4)
+    out_short_gap = analyzer.update([_make_det(7, 290, 80)], 1.8)
+    # Unobserved 0.8s MUST NOT count toward verified_stationary_sec (stays 1.0s < 1.5s)
+    assert out_short_gap.observations["N"].queued_count == 0
+
+    # Next observed step at t=2.3 adds 0.5s -> 1.5s >= min_stationary_sec -> now queued!
+    out_queued = analyzer.update([_make_det(7, 290, 80)], 2.3)
+    assert out_queued.observations["N"].queued_count == 1
+
+    # Long observation gap: missing at t=2.8, returns at t=3.8 (gap=1.5s > max_occlusion_gap_sec=1.0s)
+    analyzer.update([], 2.8)
+    out_long_gap = analyzer.update([_make_det(7, 290, 80)], 3.8)
+    assert out_long_gap.expired_track_ids == []  # 1.5s <= track_expiry_sec=3.0s
+    assert out_long_gap.observations["N"].queued_count == 0  # dwell continuity reset!
+

@@ -38,7 +38,9 @@ vision:
     stationary_speed_px_per_sec: 12.0
     min_stationary_sec: 1.5
     stop_line_proximity_px: 18.0
+    queue_max_distance_px: null
     track_history_size: 30
+    max_occlusion_gap_sec: 1.0
     track_expiry_sec: 3.0
     max_lane_overlap_ratio: 0.0
 

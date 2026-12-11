@@ -48,8 +48,10 @@ class VideoPipelineSummary:
     """Aggregate execution statistics for a completed video or camera session.
 
     Clearly distinguishes `unique_track_ids_observed` (distinct ByteTrack IDs assigned)
-    from `estimated_unique_physical_vehicles` (an estimate subject to overcounting
-    from ID switches and undercounting from missed detections).
+    from `estimated_unique_physical_vehicles` (a tracking-ID-based proxy, not a corrected
+    physical vehicle count; subject to overcounting from ID switches and undercounting from
+    missed detections. Callers must not sum lane-level cumulative counts across lanes to
+    estimate global unique vehicles).
     """
 
     source_label: str

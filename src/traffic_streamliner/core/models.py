@@ -78,6 +78,14 @@ class Approach(str, Enum):
     WEST = "W"
 
 
+class LaneRole(str, Enum):
+    """Operational role determining whether a monitored lane may request green time."""
+
+    INCOMING = "incoming"
+    OUTGOING = "outgoing"
+    MONITORING_ONLY = "monitoring_only"
+
+
 class AnchorPoint(str, Enum):
     """Bounding-box reference point used for lane ROI containment."""
 
@@ -175,6 +183,13 @@ class LaneObservation:
     measured_max_travel_time_sec: Optional[float] = None
     estimated_wait_sec: float = 0.0
     capacity_pcu: float = 12.0
+    lane_role: LaneRole = LaneRole.INCOMING
+    scheduling_eligible: bool = True
+    observation_available: bool = True
+
+    def __post_init__(self) -> None:
+        if self.lane_role != LaneRole.INCOMING:
+            self.scheduling_eligible = False
 
 
 @dataclass
@@ -206,6 +221,13 @@ class LaneState:
     measured_max_queued_wait_sec: Optional[float] = None
     measured_avg_travel_time_sec: Optional[float] = None
     measured_max_travel_time_sec: Optional[float] = None
+    lane_role: LaneRole = LaneRole.INCOMING
+    scheduling_eligible: bool = True
+    observation_available: bool = True
+
+    def __post_init__(self) -> None:
+        if self.lane_role != LaneRole.INCOMING:
+            self.scheduling_eligible = False
 
 
 @dataclass
@@ -216,10 +238,19 @@ class SchedulingDecision:
     green_duration_sec: float
     algorithm: SchedulingAlgorithm
     priority_score: float
+    candidate_scores: Dict[str, float] = field(default_factory=dict)
     score_breakdown: Dict[str, float] = field(default_factory=dict)
+    input_metrics: Dict[str, Dict[str, object]] = field(default_factory=dict)
+    source_type: SourceType = SourceType.SIMULATION
+    metric_precision: MetricPrecision = MetricPrecision.MEASURED
     starvation_override: bool = False
     coordination_note: str = ""
     reason: str = ""
+
+    @property
+    def scheduler_name(self) -> str:
+        """Return canonical scheduler name string."""
+        return self.algorithm.value
 
 
 @dataclass

@@ -186,18 +186,29 @@ def main() -> int:
 
     if last_snapshot is not None and last_analysis is not None:
         print(f"Final Timestamp:            {last_snapshot.timestamp_sec:.2f} s")
-        print(f"Most Congested Lane (end):  {last_snapshot.most_congested_lane}")
-        print("\nPer-Lane Final Metrics (source=video, precision=estimated):")
+        print(f"Most Congested Lane (all):  {last_snapshot.most_congested_lane}")
+        print(f"Most Congested (eligible):  {last_snapshot.most_congested_eligible_lane}")
+        print("\nPer-Lane Final & Full-Session Peak Metrics (source=video, precision=estimated):")
         for lid, st in sorted(last_snapshot.lane_states.items()):
             hist = density_analyzer.get_history(lid)
-            peak_d = max((h.density_score for h in hist), default=0.0)
-            peak_pcu = max((h.pcu_load for h in hist), default=0.0)
+            roll_peak_d = max((h.density_score for h in hist), default=0.0)
+            roll_peak_pcu = max((h.pcu_load for h in hist), default=0.0)
+            sess_peak = density_analyzer.get_session_peak(lid)
+            if not st.observation_available:
+                print(
+                    f"  {lid:12s} ({st.approach}/{st.lane_role.value}, eligible={st.scheduling_eligible}): "
+                    f"OBSERVATION UNAVAILABLE"
+                )
+                continue
             print(
-                f"  {lid:12s} ({st.approach}): occ={st.current_occupancy_count}, "
-                f"queued={st.queued_count}, cum={st.cumulative_count}, discharged={st.discharged_count}, "
-                f"pcu={st.pcu_load:.1f} (peak={peak_pcu:.1f}), "
-                f"density={st.density_score:.3f} (peak={peak_d:.3f}, level={st.congestion_level.value}), "
-                f"est_wait={st.queued_wait_time_sec:.2f}s, throughput={st.throughput_vpm:.1f} vpm"
+                f"  {lid:12s} ({st.approach}/{st.lane_role.value}, eligible={st.scheduling_eligible}): "
+                f"occ={st.current_occupancy_count}, queued={st.queued_count}, cum={st.cumulative_count}, "
+                f"discharged={st.discharged_count}, pcu={st.pcu_load:.1f} "
+                f"(session_peak={sess_peak.peak_pcu_load:.1f}, rolling_peak={roll_peak_pcu:.1f}), "
+                f"density={st.density_score:.3f} (session_peak={sess_peak.peak_density_score:.3f} "
+                f"@t={sess_peak.peak_timestamp_sec or 0.0:.2f}s, rolling_peak={roll_peak_d:.3f}, "
+                f"level={st.congestion_level.value}), est_wait={st.queued_wait_time_sec:.2f}s, "
+                f"throughput={st.throughput_vpm:.1f} vpm"
             )
     return 0
 

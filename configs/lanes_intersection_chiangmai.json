@@ -1,28 +1,40 @@
 {
-  "description": "Perspective lane ROIs calibrated for the 640x360 street-level intersection clip (A_intersection_with_traffic_in_Chiang_Mai,_Thailand.ogv, CC BY-SA 4.0). Captures incoming North approach, incoming East approach, foreground South discharge zone, and far West median lane.",
+  "description": "Perspective lane ROIs calibrated for the 640x360 street-level intersection clip (A_intersection_with_traffic_in_Chiang_Mai,_Thailand.ogv, CC BY-SA 4.0). NORTH_IN and EAST_IN are eligible incoming approaches; SOUTH_OUT is outgoing; WEST_SIDE is monitoring_only with unverified/occluded geometry (not eligible for scheduling).",
   "frame_width": 640,
   "frame_height": 360,
   "lanes": {
     "NORTH_IN": {
       "approach": "N",
+      "lane_role": "incoming",
+      "scheduling_eligible": true,
+      "observation_available": true,
       "capacity_pcu": 10.0,
       "polygon": [[215, 150], [435, 150], [450, 225], [205, 225]],
       "stop_line": [[205, 220], [450, 220]]
     },
     "EAST_IN": {
       "approach": "E",
+      "lane_role": "incoming",
+      "scheduling_eligible": true,
+      "observation_available": true,
       "capacity_pcu": 8.0,
       "polygon": [[480, 165], [638, 165], [638, 265], [480, 265]],
       "stop_line": [[485, 168], [485, 262]]
     },
     "SOUTH_OUT": {
       "approach": "S",
+      "lane_role": "outgoing",
+      "scheduling_eligible": false,
+      "observation_available": true,
       "capacity_pcu": 10.0,
       "polygon": [[165, 232], [455, 232], [475, 355], [140, 355]],
       "stop_line": [[145, 345], [470, 345]]
     },
     "WEST_SIDE": {
       "approach": "W",
+      "lane_role": "monitoring_only",
+      "scheduling_eligible": false,
+      "observation_available": false,
       "capacity_pcu": 6.0,
       "polygon": [[2, 150], [150, 150], [150, 215], [2, 215]],
       "stop_line": [[145, 152], [145, 212]]

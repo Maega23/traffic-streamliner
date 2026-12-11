@@ -3,35 +3,39 @@
 ## 1. Architectural Separation & Data Provenance
 1. **Data Sources (`vision/` and `simulation/`):** Tagged strictly with `SourceType.VIDEO` (`MetricPrecision.ESTIMATED`) or `SourceType.SIMULATION` (`MetricPrecision.MEASURED`). Video/model failures fail loudly via `VisionError` / `VideoSourceError` / `error_message` and never silently substitute simulated vehicle counts.
 2. **Metric Separation & Precision:**
-   - **Unique Track IDs vs. Estimated Physical Vehicles:** In video mode, `unique_track_ids_observed` counts distinct ByteTrack IDs assigned; `estimated_unique_physical_vehicles` is explicitly documented as an estimate subject to overcounting (ID switches) and undercounting (missed detections / occlusions).
+   - **Unique Track IDs vs. Estimated Physical Vehicles:** `unique_track_ids_observed` counts distinct ByteTrack IDs assigned; `estimated_unique_physical_vehicles` is explicitly a tracking-ID-based proxy (not a corrected physical vehicle count) sensitive to ID switches and missed detections. Callers must **not** sum lane-level `cumulative_count` values across lanes to estimate global unique vehicles.
    - **Current Lane Occupancy (`current_occupancy_count`):** Instantaneous vehicles inside a lane ROI (includes untracked detections).
-   - **Queued Vehicle Count (`queued_count`):** Tracked vehicles inside a lane ROI whose pixel speed stays `<= stationary_speed_px_per_sec` for at least `min_stationary_sec`. Untracked (`track_id=None`) detections are excluded.
-   - **Cumulative Vehicle Count (`cumulative_count`):** Distinct tracked IDs observed inside a lane ROI over the session.
-   - **Discharged Count (`discharged_count`) & Throughput (`throughput_vpm`):** Distinct tracked IDs crossing a lane's stop line in the forward discharge direction (guarded against reverse jitter and duplicate recounts).
-   - **Queued Waiting Time (`queued_wait_time_sec`)** vs. **Total Arrival-to-Departure Travel Time (`total_travel_time_sec`):** Queued wait measures time spent stopped/waiting behind the stop line; total travel time measures full segment traversal.
-   - **Jain's Fairness Index:** Returns `None` for empty inputs or zero-service scenarios (`sum == 0`) so complete inactivity/gridlock is never reported as 100% fairness.
+   - **Queued Vehicle Count (`queued_count`):** Tracked vehicles inside the lane's queue zone (`queue_polygon`, `queue_max_distance_px`, or full polygon) whose pixel speed stays `<= stationary_speed_px_per_sec` across observed intervals (`max_occlusion_gap_sec` guards against treating unobserved occlusion time as verified stationary dwell) for `>= min_stationary_sec`.
+   - **Cumulative & Discharged Counts:** Unique tracked IDs seen inside a lane vs. directionally crossing its stop line.
+   - **Rolling History vs. Full-Session Peaks:** `DensityAnalyzer` retains `deque(maxlen=history_window_size)` for charts alongside independent `SessionLanePeak` records for full-session maxima.
+   - **Lane Roles & Scheduling Eligibility:** `LaneRole.INCOMING` (`scheduling_eligible=True`), `LaneRole.OUTGOING` (`False`), `LaneRole.MONITORING_ONLY` (`False`). Only eligible incoming lanes with `observation_available=True` request green time.
+   - **Jain's Fairness Index:** Returns `None` for empty inputs or zero-service scenarios (`sum == 0`).
 
-## 2. Vision & Density Pipeline Details (Phases 3–4)
-- **Temporal Class Stabilization:** `TemporalClassStabilizer` aggregates recent `(raw_vehicle_type, confidence)` observations per `track_id` via confidence-weighted voting while preserving `raw_vehicle_type` on `VehicleDetection`.
-- **Lane Geometry & Deterministic Assignment:** `load_lane_roi_config()` validates frame bounds, non-degenerate polygon area, valid approach IDs (`N`, `S`, `E`, `W`), stop-line endpoints, and pairwise polygon overlap masks (`max_lane_overlap_ratio`). Each vehicle's configured anchor (`bottom_center` for perspective cameras; `center` for overhead views) is assigned to at most one lane (tie-breaker: nearest centroid, then sorted `lane_id`).
-- **Pixel-Space Motion Limitations:** Pixel speed (`px/s`) is uncalibrated and varies with perspective foreshortening, camera elevation, and input resolution; thresholds in `vision.lane_analysis` must be tuned per camera view.
-- **Oversaturated Density Preservation:** `DensityAnalyzer` computes `density_score = pcu_load / capacity_pcu` without capping at `1.0`, exposing oversaturation directly; future schedulers normalize separately via `scheduling.hybrid.normalization`.
+## 2. Phase 5 Scheduling Interface, Formulas & Tie-Breaking
+- **Interface (`BaseScheduler.select_phase`):** Accepts `(snapshot, phases, current_phase_id, timestamp_sec, history)` and returns a `SchedulingDecision` recommendation (`selected_phase_id`, `green_duration_sec`, `candidate_scores`, `score_breakdown`, `input_metrics`, `source_type`, `metric_precision`, `reason`). Schedulers do not mutate signal lights or bypass FSM safety intervals.
+- **Availability Semantics:** `aggregate_phase_demands()` distinguishes `observation_available=False` (unavailable/unobserved) from `observation_available=True, has_demand=False` (confirmed empty).
+- **Algorithms:**
+  1. **Fixed-Time:** Cyclic index rotation, static `fixed_green_sec` clamped to `[min_green_sec, max_green_sec]`.
+  2. **FCFS:** Minimum `oldest_queued_arrival_sec`; when unavailable, falls back to longest `max_queued_wait_sec`, then `pcu_load`, then `phase_order_idx`. Green: `clamp(min_green + pcu_gain * effective_pcu, min_green, max_green)`.
+  3. **Round Robin:** Deterministic circular rotation with `rr_quantum_sec` and configurable `skip_empty`, reset via `reset()`.
+  4. **Priority:** Highest instantaneous `pcu_load` (strictly independent of aging and coordination).
+  5. **Hybrid Adaptive:** Normalizes factors to `[0.0, 1.0]`:
+     - $\tilde{D}_p = \min(1.0, \text{max\_density\_score}_p / 1.0)$
+     - $\tilde{Q}_p = \min(1.0, \text{queued\_pcu}_p / 15.0)$
+     - $\text{Aging}_p = \text{aging\_score}_p$ (or $\min(1.0, (W_p / W_{\max})^{\alpha})$ when `starvation.enabled`)
+     - $B_p = 0$ if $O_{\text{ds}} < 0.80$ else $\min(1.0, (O_{\text{ds}} - 0.80) / 0.20)$ (when `coordination.enabled`)
+     - $G_p = \min(1.0, \text{green\_wave\_bonus}_p)$ (when `coordination.enabled`)
+     - $\text{Score}(p) = 0.35\tilde{D}_p + 0.25\tilde{Q}_p + 0.30\text{Aging}_p - 0.20 B_p + 0.10 G_p$
+     - $T_{\text{final}} = \text{clamp}(\text{clamp}(T_{\min} + k_{\text{pcu}} \cdot \text{PCU}_p + k_w \cdot \min(W_p, W_{\max}), T_{\min}, T_{\max}) \cdot (1 - \beta B_p), T_{\min}, T_{\max})$
+     - Tie-breaker: `(-score, -pcu_load, -max_queued_wait_sec, phase_order_idx)`.
 
 ## 3. Control Pipeline Data Flow (Coordination Before Scheduling)
 
 ```mermaid
 flowchart LR
-    OBS["LaneObservation\n(Video ROI or Simulator)"] --> DENS["Density Analyzer\n(PCU Load & Congestion)"]
-    DENS --> STARV["Starvation Monitor\n(Optional: Wait & Aging)"]
-    STARV --> COORD["Multi-Intersection Coordinator\n(Optional: Downstream Congestion & Green-Wave)"]
-    COORD --> SCHED["Scheduling Engine\n(Fixed, FCFS, RR, Priority, Hybrid)"]
-    SCHED --> FSM["Signal Controller FSM\n(min_green, Yellow, All-Red, Conflict Matrix)"]
+    OBS["LaneObservation\n(Video ROI or Simulator)"] --> DENS["Density Analyzer\n(PCU Load & Session Peaks)"]
+    DENS --> STARV["Starvation Monitor\n(Phase 7: Wait & Aging)"]
+    STARV --> COORD["Multi-Intersection Coordinator\n(Phase 9: Downstream Congestion & Green-Wave)"]
+    COORD --> SCHED["Scheduling Engine\n(Phase 5: Fixed, FCFS, RR, Priority, Hybrid)"]
+    SCHED --> FSM["Signal Controller FSM\n(Phase 6: min_green, Yellow, All-Red, Conflict Matrix)"]
 ```
-
-- **Coordination precedes scheduling:** When `coordination.enabled = true`, the coordinator enriches candidate `LaneState`s with `downstream_occupancy` (spillback backpressure) and `green_wave_bonus` *before* the scheduler ranks phases and computes green durations.
-- **Independent Benchmarking Toggles:** Both `starvation.enabled` and `coordination.enabled` can be toggled independently in config for controlled ablation and fair algorithm comparison.
-
-## 4. Signal Phase Plans & Safety Invariants
-- **Default (`4_approach`):** `PHASE_N`, `PHASE_S`, `PHASE_E`, `PHASE_W` (each approach scheduled independently; mutually conflicting).
-- **Optional (`2_phase`):** `PHASE_NS` (`N`, `S`) and `PHASE_EW` (`E`, `W`), strictly requiring exact opposing pairs.
-- **Safe Starvation Trigger:** `max_wait_sec` acts as a priority trigger (`safe_priority_trigger`). The FSM still completes `min_green_sec`, `yellow_sec`, and `all_red_sec`, and verifies `conflicting_phases` before switching.

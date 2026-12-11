@@ -141,7 +141,9 @@ class LaneAnalysisConfig:
     stationary_speed_px_per_sec: float
     min_stationary_sec: float
     stop_line_proximity_px: float
+    queue_max_distance_px: Optional[float]
     track_history_size: int
+    max_occlusion_gap_sec: float
     track_expiry_sec: float
     max_lane_overlap_ratio: float
 
@@ -435,12 +437,25 @@ def load_config(config_path: Optional[Path] = None) -> AppConfig:
     stop_prox = _require_non_negative_float(
         lane_raw.get("stop_line_proximity_px"), "vision.lane_analysis.stop_line_proximity_px"
     )
+    raw_q_dist = lane_raw.get("queue_max_distance_px", None)
+    queue_max_dist = (
+        _require_positive_float(raw_q_dist, "vision.lane_analysis.queue_max_distance_px")
+        if raw_q_dist is not None
+        else None
+    )
     hist_size = _require_positive_int(
         lane_raw.get("track_history_size"), "vision.lane_analysis.track_history_size"
+    )
+    occ_gap = _require_positive_float(
+        lane_raw.get("max_occlusion_gap_sec", 1.0), "vision.lane_analysis.max_occlusion_gap_sec"
     )
     expiry_sec = _require_positive_float(
         lane_raw.get("track_expiry_sec"), "vision.lane_analysis.track_expiry_sec"
     )
+    if occ_gap > expiry_sec:
+        raise ConfigError(
+            f"vision.lane_analysis.max_occlusion_gap_sec ({occ_gap}) cannot exceed track_expiry_sec ({expiry_sec})"
+        )
     max_overlap = _require_unit_interval(
         lane_raw.get("max_lane_overlap_ratio"), "vision.lane_analysis.max_lane_overlap_ratio"
     )
@@ -633,7 +648,9 @@ def load_config(config_path: Optional[Path] = None) -> AppConfig:
                 stationary_speed_px_per_sec=stat_speed,
                 min_stationary_sec=min_stat_sec,
                 stop_line_proximity_px=stop_prox,
+                queue_max_distance_px=queue_max_dist,
                 track_history_size=hist_size,
+                max_occlusion_gap_sec=occ_gap,
                 track_expiry_sec=expiry_sec,
                 max_lane_overlap_ratio=max_overlap,
             ),
