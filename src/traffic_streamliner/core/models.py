@@ -80,14 +80,23 @@ class Approach(str, Enum):
 
 @dataclass(frozen=True)
 class VehicleDetection:
-    """Single tracked vehicle bounding box emitted by the vision pipeline."""
+    """Single tracked or untracked vehicle bounding box emitted by the vision pipeline.
 
-    track_id: int
+    `track_id` is `None` when the tracker could not assign a persistent ID; callers
+    must never fabricate IDs or count `track_id is None` entries as unique vehicles.
+    """
+
+    track_id: Optional[int]
     vehicle_type: VehicleType
     confidence: float
     bbox_xyxy: Tuple[int, int, int, int]
     center_xy: Tuple[float, float]
     lane_id: Optional[str] = None
+
+    @property
+    def is_tracked(self) -> bool:
+        """Return True only when a valid persistent tracking ID was assigned."""
+        return self.track_id is not None
 
 
 @dataclass(frozen=True)

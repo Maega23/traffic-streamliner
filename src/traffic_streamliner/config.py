@@ -303,6 +303,16 @@ def _validate_phase_definitions(raw_defs: Dict[str, Any]) -> Dict[str, Dict[str,
             raise ConfigError(
                 f"Phase plan '{plan_name}' does not cover all approaches; missing {sorted(missing)}"
             )
+
+        if plan_name == PhasePlanType.TWO_PHASE.value:
+            phase_sets = {frozenset(apps) for apps in validated_plan.values()}
+            expected_opposing = {frozenset({"N", "S"}), frozenset({"E", "W"})}
+            if phase_sets != expected_opposing:
+                raise ConfigError(
+                    "Phase plan '2_phase' must contain exact opposing approach groups "
+                    "{N, S} and {E, W}; adjacent pairs or unequal phase memberships are not allowed."
+                )
+
         validated[plan_name] = validated_plan
 
     return validated

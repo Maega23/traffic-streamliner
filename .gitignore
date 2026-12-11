@@ -32,6 +32,7 @@ weights/
 *.webm
 *.flv
 data/uploads/
+data/outputs/
 data/samples/*.mp4
 data/samples/*.avi
 

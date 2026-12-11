@@ -126,6 +126,18 @@ class TestConfigAndModels(unittest.TestCase):
         # Wrong phase count
         with self.assertRaises(ConfigError):
             self._load_modified_yaml('      PHASE_W: ["W"]', "")
+        # Adjacent pair in 2_phase ({N, E} and {S, W})
+        with self.assertRaises(ConfigError):
+            self._load_modified_yaml(
+                '      PHASE_NS: ["N", "S"]\n      PHASE_EW: ["E", "W"]',
+                '      PHASE_NS: ["N", "E"]\n      PHASE_EW: ["S", "W"]',
+            )
+        # Unequal phase membership in 2_phase ({N, S, E} and {W})
+        with self.assertRaises(ConfigError):
+            self._load_modified_yaml(
+                '      PHASE_NS: ["N", "S"]\n      PHASE_EW: ["E", "W"]',
+                '      PHASE_NS: ["N", "S", "E"]\n      PHASE_EW: ["W"]',
+            )
 
     def test_reject_invalid_coordination_thresholds(self) -> None:
         with self.assertRaises(ConfigError):
