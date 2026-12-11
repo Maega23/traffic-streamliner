@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Dict, Optional, Sequence, Tuple
+from typing import AbstractSet, Dict, Optional, Sequence, Tuple
 
 from traffic_streamliner.config import SignalTimingsConfig
 from traffic_streamliner.core.models import (
@@ -18,7 +18,9 @@ from traffic_streamliner.scheduling.base import (
     aggregate_phase_demands,
     build_input_metrics_map,
     clamp_green_duration,
+    resolve_blocked_phases,
     resolve_fallback_phase,
+    summarize_availability_status,
     validate_scheduler_inputs,
 )
 
@@ -26,11 +28,15 @@ from traffic_streamliner.scheduling.base import (
 class FCFSScheduler(BaseScheduler):
     """Serves the phase holding the earliest queued vehicle arrival timestamp.
 
-    Fallback behavior when `oldest_queued_arrival_sec` is unavailable on active phases
-    (e.g., video detections without stable queue arrival times or moving-only occupancy):
-    1. Phases with a valid `oldest_queued_arrival_sec` take precedence over phases without one.
-    2. Among active phases lacking `oldest_queued_arrival_sec`, rank by longest observed
-       `max_queued_wait_sec`, then highest `pcu_load`, then `phase_order_idx`.
+    Note on mixed/incomplete observations:
+    Phases with a known `oldest_queued_arrival_sec` are explicitly ranked ahead of
+    phases lacking arrival timestamps (e.g., moving-only occupancy or incomplete CV
+    queue observations), which can disadvantage approaches with incomplete sensing
+    when mixed with exact simulation timestamps.
+
+    Fallback order when `oldest_queued_arrival_sec` is `None`:
+    rank by longest observed `max_queued_wait_sec`, then highest `pcu_load`, then
+    `phase_order_idx`.
     """
 
     def __init__(self, timings: SignalTimingsConfig) -> None:
@@ -41,9 +47,14 @@ class FCFSScheduler(BaseScheduler):
         return SchedulingAlgorithm.FCFS
 
     def _rank_key(self, demand: PhaseDemand) -> Tuple[int, float, float, float, int]:
-        # Lower key wins.
         if demand.oldest_queued_arrival_sec is not None:
-            return (0, demand.oldest_queued_arrival_sec, -demand.queued_pcu, -demand.pcu_load, demand.phase_order_idx)
+            return (
+                0,
+                demand.oldest_queued_arrival_sec,
+                -demand.queued_pcu,
+                -demand.pcu_load,
+                demand.phase_order_idx,
+            )
         return (1, -demand.max_queued_wait_sec, -demand.pcu_load, 0.0, demand.phase_order_idx)
 
     def select_phase(
@@ -53,29 +64,36 @@ class FCFSScheduler(BaseScheduler):
         current_phase_id: Optional[str],
         timestamp_sec: float,
         history: Optional[SchedulingHistory] = None,
+        *,
+        blocked_phases: Optional[AbstractSet[str]] = None,
     ) -> SchedulingDecision:
         validate_scheduler_inputs(snapshot, phases, timestamp_sec)
-        demands = aggregate_phase_demands(snapshot, phases)
-        active = [d for d in demands if d.has_available_observation and d.has_demand]
+        blocked_set = resolve_blocked_phases(snapshot, blocked_phases)
+        demands = aggregate_phase_demands(snapshot, phases, blocked_phases=blocked_set)
+        active = [
+            d
+            for d in demands
+            if (not d.is_blocked) and d.has_available_observation and d.has_demand
+        ]
 
         candidate_scores: Dict[str, float] = {}
         for d in demands:
-            if not d.has_available_observation or not d.has_demand:
+            if d.is_blocked or not d.has_available_observation or not d.has_demand:
                 candidate_scores[d.phase_id] = 0.0
             elif d.oldest_queued_arrival_sec is not None:
-                # Higher score for earlier arrival (elapsed wait proxy >= 0)
-                candidate_scores[d.phase_id] = max(0.001, timestamp_sec - d.oldest_queued_arrival_sec + 1.0)
+                candidate_scores[d.phase_id] = max(
+                    0.001, timestamp_sec - d.oldest_queued_arrival_sec + 1.0
+                )
             else:
-                candidate_scores[d.phase_id] = max(0.001, d.max_queued_wait_sec + 0.01 * d.pcu_load)
+                candidate_scores[d.phase_id] = max(
+                    0.001, d.max_queued_wait_sec + 0.01 * d.pcu_load
+                )
+
+        excluded = tuple(sorted(d.phase_id for d in demands if d.is_blocked))
 
         if not active:
-            fallback = resolve_fallback_phase(phases, current_phase_id)
-            any_avail = any(d.has_available_observation for d in demands)
-            status_note = (
-                "all eligible incoming phases confirmed empty"
-                if any_avail
-                else "no available incoming lane observations"
-            )
+            fallback = resolve_fallback_phase(phases, current_phase_id, blocked_phases=blocked_set)
+            status_note = summarize_availability_status(demands)
             return SchedulingDecision(
                 selected_phase_id=fallback.phase_id,
                 green_duration_sec=self._timings.min_green_sec,
@@ -86,6 +104,7 @@ class FCFSScheduler(BaseScheduler):
                 input_metrics=build_input_metrics_map(demands),
                 source_type=snapshot.source_type,
                 metric_precision=snapshot.metric_precision,
+                blocked_phases_excluded=excluded,
                 reason=f"FCFS idle fallback to {fallback.phase_id} ({status_note}).",
             )
 
@@ -98,12 +117,14 @@ class FCFSScheduler(BaseScheduler):
         if winner.oldest_queued_arrival_sec is not None:
             reason = (
                 f"FCFS selected {winner.phase_id} (earliest queued arrival at "
-                f"t={winner.oldest_queued_arrival_sec:.2f}s, effective_pcu={effective_pcu:.1f})."
+                f"t={winner.oldest_queued_arrival_sec:.2f}s, status={winner.observation_status.value}, "
+                f"effective_pcu={effective_pcu:.1f})."
             )
         else:
             reason = (
                 f"FCFS selected {winner.phase_id} via fallback (arrival timestamp unavailable; "
-                f"wait={winner.max_queued_wait_sec:.2f}s, pcu={winner.pcu_load:.1f})."
+                f"status={winner.observation_status.value}, wait={winner.max_queued_wait_sec:.2f}s, "
+                f"pcu={winner.pcu_load:.1f})."
             )
 
         return SchedulingDecision(
@@ -113,12 +134,17 @@ class FCFSScheduler(BaseScheduler):
             priority_score=candidate_scores[winner.phase_id],
             candidate_scores=candidate_scores,
             score_breakdown={
-                "oldest_arrival_sec": winner.oldest_queued_arrival_sec or -1.0,
+                "oldest_arrival_sec": (
+                    float(winner.oldest_queued_arrival_sec)
+                    if winner.oldest_queued_arrival_sec is not None
+                    else None
+                ),
                 "effective_pcu": effective_pcu,
                 "green_duration_sec": green_sec,
             },
             input_metrics=build_input_metrics_map(demands),
             source_type=snapshot.source_type,
             metric_precision=snapshot.metric_precision,
+            blocked_phases_excluded=excluded,
             reason=reason,
         )

@@ -14,6 +14,7 @@ from traffic_streamliner.core.models import (
     LaneRole,
     LaneState,
     MetricPrecision,
+    PhaseDefinition,
     PhasePlanType,
     SchedulingAlgorithm,
     SignalLight,
@@ -24,6 +25,7 @@ from traffic_streamliner.scheduling import (
     FCFSScheduler,
     FixedTimeScheduler,
     HybridAdaptiveScheduler,
+    ObservationStatus,
     PriorityScheduler,
     RoundRobinScheduler,
     SchedulerInputError,
@@ -355,7 +357,98 @@ def test_equal_score_tie_breaking_invalid_inputs_and_reproducibility() -> None:
 
     # Reproducibility across independent sessions after reset()
     rr = create_scheduler(SchedulingAlgorithm.ROUND_ROBIN, cfg)
-    seq1 = [rr.select_phase(snap_tie, phases, None, 10.0).selected_phase_id for _ in range(4)]
+    seq1 = [rr.select_phase(snap_tie, phases, None, 100.0).selected_phase_id for _ in range(4)]
     rr.reset()
-    seq2 = [rr.select_phase(snap_tie, phases, None, 10.0).selected_phase_id for _ in range(4)]
+    seq2 = [rr.select_phase(snap_tie, phases, None, 100.0).selected_phase_id for _ in range(4)]
     assert seq1 == seq2
+
+
+def test_phase5_corrections_validation_fcfs_zero_arrival_and_partial_obs() -> None:
+    cfg = load_config()
+    phases = cfg.signal_control.build_phases()
+    sched = FCFSScheduler(cfg.signal_control.timings)
+
+    # 1) FCFS valid oldest_queued_arrival_sec == 0.0 must NOT become -1.0
+    snap_zero = _snapshot(
+        {
+            "N": _lane("N", "N", occ=2, queued=2, pcu=2.0, q_pcu=2.0, oldest_arrival=0.0),
+            "S": _lane("S", "S", occ=2, queued=2, pcu=2.0, q_pcu=2.0, oldest_arrival=10.0),
+        },
+        timestamp_sec=50.0,
+    )
+    dec_zero = sched.select_phase(snap_zero, phases, "PHASE_E", 50.0)
+    assert dec_zero.selected_phase_id == "PHASE_N"
+    assert dec_zero.score_breakdown["oldest_arrival_sec"] == 0.0
+
+    # 2) Strengthened validation: fractional, bool, queued > occ, inconsistent q_pcu, future arrival, bad phase
+    bad_frac = _lane("N", "N", occ=2, pcu=2.0)
+    bad_frac.current_occupancy_count = 1.5  # type: ignore[assignment]
+    with pytest.raises(SchedulerInputError):
+        sched.select_phase(_snapshot({"N": bad_frac}), phases, "PHASE_N", 10.0)
+
+    bad_bool = _lane("N", "N", occ=2, pcu=2.0)
+    bad_bool.queued_count = True  # type: ignore[assignment]
+    with pytest.raises(SchedulerInputError):
+        sched.select_phase(_snapshot({"N": bad_bool}), phases, "PHASE_N", 10.0)
+
+    with pytest.raises(SchedulerInputError, match="queued_count"):
+        sched.select_phase(_snapshot({"N": _lane("N", "N", occ=1, queued=3, pcu=3.0, q_pcu=3.0)}), phases, "PHASE_N", 10.0)
+
+    with pytest.raises(SchedulerInputError, match="queued_pcu"):
+        sched.select_phase(_snapshot({"N": _lane("N", "N", occ=2, queued=0, pcu=2.0, q_pcu=1.0)}), phases, "PHASE_N", 10.0)
+
+    with pytest.raises(SchedulerInputError, match="future"):
+        sched.select_phase(_snapshot({"N": _lane("N", "N", occ=1, queued=1, pcu=1.0, q_pcu=1.0, oldest_arrival=120.0)}, timestamp_sec=100.0), phases, "PHASE_N", 100.0)
+
+    bad_phases = [PhaseDefinition(phase_id="PHASE_X", approaches=("X",))]
+    with pytest.raises(SchedulerInputError, match="invalid approach"):
+        sched.select_phase(snap_zero, bad_phases, "PHASE_X", 50.0)
+
+    # 3) Partially observed vs confirmed empty vs unavailable status metadata
+    snap_partial = _snapshot(
+        {
+            "N1": _lane("N1", "N", occ=2, queued=2, pcu=2.0, q_pcu=2.0, oldest_arrival=40.0),
+            "N2": _lane("N2", "N", available=False),
+            "S1": _lane("S1", "S"),  # confirmed_empty
+            "E1": _lane("E1", "E", available=False),  # unavailable
+        },
+        timestamp_sec=50.0,
+    )
+    dec_p = sched.select_phase(snap_partial, phases, "PHASE_W", 50.0)
+    assert dec_p.input_metrics["PHASE_N"]["observation_status"] == ObservationStatus.PARTIALLY_OBSERVED.value
+    assert dec_p.input_metrics["PHASE_S"]["observation_status"] == ObservationStatus.CONFIRMED_EMPTY.value
+    assert dec_p.input_metrics["PHASE_E"]["observation_status"] == ObservationStatus.UNAVAILABLE.value
+
+
+def test_round_robin_unknown_policy_and_blocked_phase_starvation_guard() -> None:
+    cfg = load_config()
+    phases = cfg.signal_control.build_phases()
+
+    # Unknown observation policies in Round Robin: N=unavailable, S=confirmed_empty, E=demand
+    snap_unknown = _snapshot(
+        {
+            "N": _lane("N", "N", available=False),
+            "S": _lane("S", "S"),
+            "E": _lane("E", "E", occ=2, pcu=2.0),
+            "W": _lane("W", "W"),
+        }
+    )
+    rr_skip = RoundRobinScheduler(cfg.signal_control.timings, skip_empty=True, unknown_policy="skip_if_known_demand")
+    assert rr_skip.select_phase(snap_unknown, phases, "PHASE_W", 10.0).selected_phase_id == "PHASE_E"
+
+    rr_inc = RoundRobinScheduler(cfg.signal_control.timings, skip_empty=True, unknown_policy="include")
+    assert rr_inc.select_phase(snap_unknown, phases, "PHASE_W", 10.0).selected_phase_id == "PHASE_N"
+
+    # Starvation trigger CANNOT override blocked_phases in Hybrid
+    hybrid = create_scheduler(SchedulingAlgorithm.HYBRID, cfg)
+    snap_blocked = _snapshot(
+        {
+            "N": _lane("N", "N", occ=5, queued=5, pcu=8.0, q_pcu=8.0, density=0.8, wait_sec=110.0, aging=1.0, starved=True),
+            "S": _lane("S", "S", occ=2, queued=2, pcu=2.0, q_pcu=2.0, density=0.2),
+        }
+    )
+    dec = hybrid.select_phase(snap_blocked, phases, "PHASE_E", 120.0, blocked_phases={"PHASE_N"})
+    assert dec.selected_phase_id == "PHASE_S"
+    assert dec.starvation_override is False
+    assert "PHASE_N" in dec.blocked_phases_excluded
+

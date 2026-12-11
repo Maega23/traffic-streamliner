@@ -239,11 +239,12 @@ class SchedulingDecision:
     algorithm: SchedulingAlgorithm
     priority_score: float
     candidate_scores: Dict[str, float] = field(default_factory=dict)
-    score_breakdown: Dict[str, float] = field(default_factory=dict)
+    score_breakdown: Dict[str, Optional[float]] = field(default_factory=dict)
     input_metrics: Dict[str, Dict[str, object]] = field(default_factory=dict)
     source_type: SourceType = SourceType.SIMULATION
     metric_precision: MetricPrecision = MetricPrecision.MEASURED
     starvation_override: bool = False
+    blocked_phases_excluded: Tuple[str, ...] = ()
     coordination_note: str = ""
     reason: str = ""
 
@@ -277,4 +278,5 @@ class IntersectionSnapshot:
     max_travel_time_sec: Optional[float] = None
     most_congested_lane: Optional[str] = None
     last_decision: Optional[SchedulingDecision] = None
+    blocked_phases: Tuple[str, ...] = ()
     error_message: Optional[str] = None

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, Optional, Sequence, Tuple
+from typing import AbstractSet, Dict, Optional, Sequence, Tuple
 
 from traffic_streamliner.config import (
     CoordinationConfig,
@@ -24,7 +24,9 @@ from traffic_streamliner.scheduling.base import (
     aggregate_phase_demands,
     build_input_metrics_map,
     clamp_green_duration,
+    resolve_blocked_phases,
     resolve_fallback_phase,
+    summarize_availability_status,
     validate_scheduler_inputs,
 )
 
@@ -50,6 +52,12 @@ class HybridAdaptiveScheduler(BaseScheduler):
     Dynamic green duration:
         T_base  = clamp(T_min + k_pcu * PCU_p + k_w * min(W_p, W_max), T_min, T_max)
         T_final = clamp(T_base * (1.0 - beta * Backpressure), T_min, T_max)
+
+    Limitations prior to Phase 9 coordinator:
+    - Downstream occupancy penalty treats `downstream_occupancy` as a phase-level external input
+      without differentiating turn-specific downstream capacities or multi-hop spillback paths.
+    - Blocked-phase eligibility (`blocked_phases`) always overrides starvation triggers; controller
+      safety constraints (Phase 6) remain authoritative.
     """
 
     def __init__(
@@ -114,7 +122,11 @@ class HybridAdaptiveScheduler(BaseScheduler):
             backpressure_norm=bp_norm,
             green_wave_norm=gw_norm,
             weighted_score=score,
-            starvation_triggered=self._starv_cfg.enabled and demand.any_starvation_triggered,
+            starvation_triggered=(
+                self._starv_cfg.enabled
+                and (not demand.is_blocked)
+                and demand.any_starvation_triggered
+            ),
         )
 
     def compute_green_duration(self, demand: PhaseDemand, backpressure_norm: float) -> float:
@@ -139,7 +151,6 @@ class HybridAdaptiveScheduler(BaseScheduler):
         demand: PhaseDemand,
         factors: HybridFactorBreakdown,
     ) -> Tuple[int, float, float, float, float, int]:
-        # Higher priority wins (negated for min()); deterministic tie-breaker by phase_order_idx
         starved_rank = 0 if factors.starvation_triggered else 1
         wait_rank = -demand.max_queued_wait_sec if factors.starvation_triggered else 0.0
         return (
@@ -158,31 +169,29 @@ class HybridAdaptiveScheduler(BaseScheduler):
         current_phase_id: Optional[str],
         timestamp_sec: float,
         history: Optional[SchedulingHistory] = None,
+        *,
+        blocked_phases: Optional[AbstractSet[str]] = None,
     ) -> SchedulingDecision:
         validate_scheduler_inputs(snapshot, phases, timestamp_sec)
-        demands = aggregate_phase_demands(snapshot, phases)
+        blocked_set = resolve_blocked_phases(snapshot, blocked_phases)
+        demands = aggregate_phase_demands(snapshot, phases, blocked_phases=blocked_set)
 
-        factor_map: Dict[str, HybridFactorBreakdown] = {}
         candidate_scores: Dict[str, float] = {}
         active: list[Tuple[PhaseDemand, HybridFactorBreakdown]] = []
 
         for d in demands:
-            if d.has_available_observation and d.has_demand:
+            if (not d.is_blocked) and d.has_available_observation and d.has_demand:
                 fb = self.compute_factors(d)
-                factor_map[d.phase_id] = fb
                 candidate_scores[d.phase_id] = fb.weighted_score
                 active.append((d, fb))
             else:
                 candidate_scores[d.phase_id] = 0.0
 
+        excluded = tuple(sorted(d.phase_id for d in demands if d.is_blocked))
+
         if not active:
-            fallback = resolve_fallback_phase(phases, current_phase_id)
-            any_avail = any(d.has_available_observation for d in demands)
-            status_note = (
-                "all eligible incoming phases confirmed empty"
-                if any_avail
-                else "no available incoming lane observations"
-            )
+            fallback = resolve_fallback_phase(phases, current_phase_id, blocked_phases=blocked_set)
+            status_note = summarize_availability_status(demands)
             return SchedulingDecision(
                 selected_phase_id=fallback.phase_id,
                 green_duration_sec=self._timings.min_green_sec,
@@ -193,6 +202,7 @@ class HybridAdaptiveScheduler(BaseScheduler):
                 input_metrics=build_input_metrics_map(demands),
                 source_type=snapshot.source_type,
                 metric_precision=snapshot.metric_precision,
+                blocked_phases_excluded=excluded,
                 reason=f"Hybrid idle fallback to {fallback.phase_id} ({status_note}).",
             )
 
@@ -210,7 +220,8 @@ class HybridAdaptiveScheduler(BaseScheduler):
             f"Hybrid selected {winner_demand.phase_id} (score={winner_factors.weighted_score:.3f}, "
             f"D~={winner_factors.density_norm:.2f}, Q~={winner_factors.queue_norm:.2f}, "
             f"Aging={winner_factors.aging_norm:.2f}, B={winner_factors.backpressure_norm:.2f}, "
-            f"GW={winner_factors.green_wave_norm:.2f}, green={green_sec:.1f}s"
+            f"GW={winner_factors.green_wave_norm:.2f}, status={winner_demand.observation_status.value}, "
+            f"green={green_sec:.1f}s"
             + (", STARVATION_TRIGGERED" if winner_factors.starvation_triggered else "")
             + ")."
         )
@@ -234,6 +245,7 @@ class HybridAdaptiveScheduler(BaseScheduler):
             source_type=snapshot.source_type,
             metric_precision=snapshot.metric_precision,
             starvation_override=winner_factors.starvation_triggered,
+            blocked_phases_excluded=excluded,
             coordination_note=coord_note,
             reason=reason,
         )

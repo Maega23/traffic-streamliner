@@ -10,7 +10,8 @@ Traffic Streamliner combines **YOLOv8 + ByteTrack** real-time vehicle detection 
 - **Phase 2:** Python 3.10.11 `.venv`, CPU-only PyTorch (`2.5.1+cpu`) + torchvision (`0.20.1+cpu`), Ultralytics (`8.4.233`), OpenCV (`4.11.0.86`), ByteTrack (`lapx==0.13.1`), `PyYAML`, `Flask`, `pandas`, `pytest`, and `scripts/verify_environment.py`.
 - **Phase 3:** CPU YOLOv8n vehicle detection, confidence-weighted temporal class stabilization, configurable ByteTrack tracking (`vision/detector.py`), OpenCV video/camera ingestion with stride-aware timestamps, fallback FPS reporting, explicit termination reasons, and resource cleanup (`vision/video_pipeline.py`), plus `scripts/demo_detection.py`.
 - **Phase 4:** Polygon lane ROI validation (`incoming`, `outgoing`, `monitoring_only` roles), extended queue & occlusion-gap-safe stationary estimation, directional stop-line discharge counting (`vision/lane_roi.py`), PCU-weighted density, congestion bands, rolling history, and full-session peak tracking (`analysis/density.py`), plus `scripts/demo_lane_density.py`.
-- **Phase 5:** Five independent traffic signal scheduling strategies (`scheduling/base.py`, `fixed_time.py`, `fcfs.py`, `round_robin.py`, `priority.py`, `hybrid.py`) supporting `4_approach` and `2_phase` plans, role/availability filtering, normalized hybrid scoring, and `scripts/demo_scheduling.py`.
+- **Phase 5:** Five independent traffic signal scheduling strategies (`scheduling/base.py`, `fixed_time.py`, `fcfs.py`, `round_robin.py`, `priority.py`, `hybrid.py`) supporting `4_approach` and `2_phase` plans, strict count/PCU/timestamp validation, role/availability/blocked-phase filtering, normalized hybrid scoring, and `scripts/demo_scheduling.py`.
+- **Phase 6:** Deterministic simulation-only signal FSM controller (`control/signal_controller.py`) enforcing safe `ALL_RED` startup (`initial_all_red_sec=2.0s`), conflict matrix invariants, `min_green_sec=10.0s`, `max_green_sec=60.0s` continuous green cap, `YELLOW=3.0s`, `ALL_RED=2.0s`, bounded same-phase extensions, blocked-phase safe transitions, and `scripts/demo_signal_controller.py`.
 
 ## Windows Setup & Execution (Python 3.10.11, CPU-Only)
 
@@ -52,9 +53,13 @@ pip install -e . --no-deps
 
 # Phase 5: Synthetic scheduling algorithm comparison CLI demo
 .\.venv\Scripts\python.exe scripts\demo_scheduling.py
+
+# Phase 6: Deterministic SignalController FSM + schedulers CLI demo
+.\.venv\Scripts\python.exe scripts\demo_signal_controller.py
 ```
 
 ## Module Guide (Phases 3–5)
 - **`vision/detector.py` & `vision/video_pipeline.py`:** CPU YOLOv8n + ByteTrack, temporal class stabilization, stride-aware timestamps, explicit `TerminationReason` and `used_fallback_fps`, and tracking-ID proxy documentation (`estimated_unique_physical_vehicles` is not summed across lanes).
 - **`vision/lane_roi.py` & `analysis/density.py`:** Lane roles (`incoming`, `outgoing`, `monitoring_only`), optional `queue_polygon` / `queue_max_distance_px`, occlusion-gap-aware stationary duration, PCU weighting (`car=1.0`, `motorcycle=0.5`, `bus=2.5`, `truck=3.0`), raw density (`> 1.0` preserved), rolling chart history (`history_window_size=120`), and independent full-session peak tracking (`SessionLanePeak`).
-- **`scheduling/` (`base.py`, `fixed_time.py`, `fcfs.py`, `round_robin.py`, `priority.py`, `hybrid.py`):** Common `BaseScheduler.select_phase()` interface operating exclusively on `scheduling_eligible` incoming lanes, distinguishing unavailable observations from confirmed empty lanes, and returning `SchedulingDecision` objects (recommendations only; safe signal FSM belongs to Phase 6).
+- **`scheduling/` (`base.py`, `fixed_time.py`, `fcfs.py`, `round_robin.py`, `priority.py`, `hybrid.py`):** Common `BaseScheduler.select_phase()` interface operating exclusively on `scheduling_eligible` incoming lanes, distinguishing `available`, `confirmed_empty`, `partially_observed`, and `unavailable` phases, supporting `blocked_phases` and Round Robin `round_robin_unknown_policy`, and returning `SchedulingDecision` recommendations.
+- **`control/signal_controller.py` (`SignalController`):** Deterministic simulation-only FSM (`ALL_RED`, `GREEN`, `YELLOW`) with symmetric conflict matrix validation, safe `ALL_RED` startup/reset, bounded same-phase green extensions up to `max_green_sec`, immutable clearance intervals (`YELLOW` + `ALL_RED`), and audit `SignalTransitionEvent` history. Not connected to physical traffic hardware.

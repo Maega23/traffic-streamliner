@@ -4,6 +4,7 @@ from traffic_streamliner.config import AppConfig
 from traffic_streamliner.core.models import SchedulingAlgorithm
 from traffic_streamliner.scheduling.base import (
     BaseScheduler,
+    ObservationStatus,
     PhaseDemand,
     SchedulerInputError,
     SchedulingHistory,
@@ -29,6 +30,7 @@ def create_scheduler(algorithm: SchedulingAlgorithm, config: AppConfig) -> BaseS
         return RoundRobinScheduler(
             timings,
             skip_empty=config.scheduling.round_robin_skip_empty,
+            unknown_policy=config.scheduling.round_robin_unknown_policy,
         )
     if algorithm == SchedulingAlgorithm.PRIORITY:
         return PriorityScheduler(timings)
@@ -48,6 +50,7 @@ __all__ = [
     "FixedTimeScheduler",
     "HybridAdaptiveScheduler",
     "HybridFactorBreakdown",
+    "ObservationStatus",
     "PhaseDemand",
     "PriorityScheduler",
     "RoundRobinScheduler",

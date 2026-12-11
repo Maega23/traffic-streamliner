@@ -4,32 +4,31 @@
 1. **Data Sources (`vision/` and `simulation/`):** Tagged strictly with `SourceType.VIDEO` (`MetricPrecision.ESTIMATED`) or `SourceType.SIMULATION` (`MetricPrecision.MEASURED`). Video/model failures fail loudly via `VisionError` / `VideoSourceError` / `error_message` and never silently substitute simulated vehicle counts.
 2. **Metric Separation & Precision:**
    - **Unique Track IDs vs. Estimated Physical Vehicles:** `unique_track_ids_observed` counts distinct ByteTrack IDs assigned; `estimated_unique_physical_vehicles` is explicitly a tracking-ID-based proxy (not a corrected physical vehicle count) sensitive to ID switches and missed detections. Callers must **not** sum lane-level `cumulative_count` values across lanes to estimate global unique vehicles.
-   - **Current Lane Occupancy (`current_occupancy_count`):** Instantaneous vehicles inside a lane ROI (includes untracked detections).
-   - **Queued Vehicle Count (`queued_count`):** Tracked vehicles inside the lane's queue zone (`queue_polygon`, `queue_max_distance_px`, or full polygon) whose pixel speed stays `<= stationary_speed_px_per_sec` across observed intervals (`max_occlusion_gap_sec` guards against treating unobserved occlusion time as verified stationary dwell) for `>= min_stationary_sec`.
-   - **Cumulative & Discharged Counts:** Unique tracked IDs seen inside a lane vs. directionally crossing its stop line.
+   - **Current Lane Occupancy (`current_occupancy_count`)** vs. **Queued Vehicle Count (`queued_count`)** vs. **Cumulative & Discharged Counts**.
    - **Rolling History vs. Full-Session Peaks:** `DensityAnalyzer` retains `deque(maxlen=history_window_size)` for charts alongside independent `SessionLanePeak` records for full-session maxima.
-   - **Lane Roles & Scheduling Eligibility:** `LaneRole.INCOMING` (`scheduling_eligible=True`), `LaneRole.OUTGOING` (`False`), `LaneRole.MONITORING_ONLY` (`False`). Only eligible incoming lanes with `observation_available=True` request green time.
+   - **Lane Roles & Scheduling Eligibility:** `LaneRole.INCOMING` (`scheduling_eligible=True`), `LaneRole.OUTGOING` (`False`), `LaneRole.MONITORING_ONLY` (`False`).
    - **Jain's Fairness Index:** Returns `None` for empty inputs or zero-service scenarios (`sum == 0`).
 
-## 2. Phase 5 Scheduling Interface, Formulas & Tie-Breaking
-- **Interface (`BaseScheduler.select_phase`):** Accepts `(snapshot, phases, current_phase_id, timestamp_sec, history)` and returns a `SchedulingDecision` recommendation (`selected_phase_id`, `green_duration_sec`, `candidate_scores`, `score_breakdown`, `input_metrics`, `source_type`, `metric_precision`, `reason`). Schedulers do not mutate signal lights or bypass FSM safety intervals.
-- **Availability Semantics:** `aggregate_phase_demands()` distinguishes `observation_available=False` (unavailable/unobserved) from `observation_available=True, has_demand=False` (confirmed empty).
-- **Algorithms:**
-  1. **Fixed-Time:** Cyclic index rotation, static `fixed_green_sec` clamped to `[min_green_sec, max_green_sec]`.
-  2. **FCFS:** Minimum `oldest_queued_arrival_sec`; when unavailable, falls back to longest `max_queued_wait_sec`, then `pcu_load`, then `phase_order_idx`. Green: `clamp(min_green + pcu_gain * effective_pcu, min_green, max_green)`.
-  3. **Round Robin:** Deterministic circular rotation with `rr_quantum_sec` and configurable `skip_empty`, reset via `reset()`.
-  4. **Priority:** Highest instantaneous `pcu_load` (strictly independent of aging and coordination).
-  5. **Hybrid Adaptive:** Normalizes factors to `[0.0, 1.0]`:
-     - $\tilde{D}_p = \min(1.0, \text{max\_density\_score}_p / 1.0)$
-     - $\tilde{Q}_p = \min(1.0, \text{queued\_pcu}_p / 15.0)$
-     - $\text{Aging}_p = \text{aging\_score}_p$ (or $\min(1.0, (W_p / W_{\max})^{\alpha})$ when `starvation.enabled`)
-     - $B_p = 0$ if $O_{\text{ds}} < 0.80$ else $\min(1.0, (O_{\text{ds}} - 0.80) / 0.20)$ (when `coordination.enabled`)
-     - $G_p = \min(1.0, \text{green\_wave\_bonus}_p)$ (when `coordination.enabled`)
-     - $\text{Score}(p) = 0.35\tilde{D}_p + 0.25\tilde{Q}_p + 0.30\text{Aging}_p - 0.20 B_p + 0.10 G_p$
-     - $T_{\text{final}} = \text{clamp}(\text{clamp}(T_{\min} + k_{\text{pcu}} \cdot \text{PCU}_p + k_w \cdot \min(W_p, W_{\max}), T_{\min}, T_{\max}) \cdot (1 - \beta B_p), T_{\min}, T_{\max})$
-     - Tie-breaker: `(-score, -pcu_load, -max_queued_wait_sec, phase_order_idx)`.
+## 2. Phase 5 Scheduling Interface, Formulas & Policies
+- **Interface (`BaseScheduler.select_phase`):** Accepts `(snapshot, phases, current_phase_id, timestamp_sec, history, blocked_phases)` and returns a `SchedulingDecision` recommendation.
+- **Observation Statuses:** Distinguishes `available`, `confirmed_empty`, `partially_observed`, and `unavailable` phases.
+- **FCFS Known-Arrival Preference:** Prefers known `oldest_queued_arrival_sec` (including `0.0`, preserved via explicit `None` check) over fallback wait/PCU ranking; mixed sensing completeness can disadvantage approaches without arrival timestamps.
+- **Round Robin Unknown Policy:** Configurable `round_robin_unknown_policy` (`skip_if_known_demand`, `include`, `always_skip`).
+- **Blocked-Phase Eligibility & Hybrid Downstream Limitation:** `blocked_phases` excludes restricted phases even when `starvation_triggered=True`. Prior to Phase 9, `downstream_occupancy` is an external phase-level input without turning-split modeling.
 
-## 3. Control Pipeline Data Flow (Coordination Before Scheduling)
+## 3. Phase 6 Signal Controller FSM (`control/signal_controller.py`)
+- **Simulation-Only Scope:** Pure deterministic FSM driven by explicit simulation timestamps (`advance_to` / `step`); zero `time.sleep()`, wall-clock timing, or physical controller integration.
+- **Safe Initialization & Reset:** Starts in `ALL_RED` (all approaches `RED`) for `initial_all_red_sec` (`2.0s`).
+- **State Transition Table:**
+  - `ALL_RED` (elapsed `>= target`, eligible unblocked `pending_phase_id`) $\to$ `GREEN`
+  - `GREEN` (switch requested & `continuous_green >= min_green_sec`, OR `continuous_green >= max_green_sec`, OR active phase blocked) $\to$ `YELLOW` (`3.0s`)
+  - `YELLOW` (elapsed `>= yellow_sec`) $\to$ `ALL_RED` (`2.0s`)
+  - `ALL_RED` (all phases blocked or no alternative after max green) $\to$ hold `ALL_RED`
+- **Conflict Matrix & `2_phase` Abstraction:** Symmetric conflict matrix validated at startup and asserted on every state change. `2_phase` (`PHASE_NS`, `PHASE_EW`) is a simplified simulation abstraction and does not assert conflict-free unprotected real-world turning movements.
+- **Same-Phase Extension & Max Continuous Green:** Repeated same-phase recommendations extend `GREEN` only up to `max_green_sec - continuous_green_sec` without resetting `continuous_green_sec`, preserving `latest_recommendation` separately from `executed_decision`.
+- **Clearance Handling:** `YELLOW` allows updating `pending_phase_id` without shortening `yellow_sec`; active `ALL_RED` locks `pending_phase_id` unless resting with `pending_phase_id=None`.
+
+## 4. Control Pipeline Data Flow (Coordination Before Scheduling)
 
 ```mermaid
 flowchart LR

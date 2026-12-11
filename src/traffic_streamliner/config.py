@@ -22,6 +22,7 @@ from traffic_streamliner.core.models import (
 VALID_APPROACHES: Set[str] = {a.value for a in Approach}
 VALID_VEHICLE_TYPES: Set[str] = {v.value for v in VehicleType}
 VALID_STARVATION_MODES: Set[str] = {"safe_priority_trigger"}
+VALID_RR_UNKNOWN_POLICIES: Set[str] = {"skip_if_known_demand", "include", "always_skip"}
 
 
 class ConfigError(ValueError):
@@ -181,6 +182,7 @@ class SignalTimingsConfig:
     rr_quantum_sec: float
     yellow_sec: float
     all_red_sec: float
+    initial_all_red_sec: float
     pcu_green_gain_sec: float
     wait_green_gain_sec: float
 
@@ -240,6 +242,7 @@ class HybridNormalizationConfig:
 class SchedulingConfig:
     default_algorithm: SchedulingAlgorithm
     round_robin_skip_empty: bool
+    round_robin_unknown_policy: str
     normalization: HybridNormalizationConfig
     weights: HybridWeightsConfig
 
@@ -514,6 +517,10 @@ def load_config(config_path: Optional[Path] = None) -> AppConfig:
         )
     yellow_sec = _require_positive_float(tim_raw.get("yellow_sec"), "signal_control.timings.yellow_sec")
     all_red_sec = _require_positive_float(tim_raw.get("all_red_sec"), "signal_control.timings.all_red_sec")
+    initial_all_red_sec = _require_non_negative_float(
+        tim_raw.get("initial_all_red_sec", all_red_sec),
+        "signal_control.timings.initial_all_red_sec",
+    )
     pcu_gain = _require_non_negative_float(
         tim_raw.get("pcu_green_gain_sec"), "signal_control.timings.pcu_green_gain_sec"
     )
@@ -540,6 +547,12 @@ def load_config(config_path: Optional[Path] = None) -> AppConfig:
             f"Invalid scheduling.default_algorithm: {sch_raw.get('default_algorithm')!r}"
         ) from exc
     rr_skip_empty = _require_bool(sch_raw.get("round_robin_skip_empty"), "scheduling.round_robin_skip_empty")
+    rr_unknown_policy = str(sch_raw.get("round_robin_unknown_policy", "skip_if_known_demand"))
+    if rr_unknown_policy not in VALID_RR_UNKNOWN_POLICIES:
+        raise ConfigError(
+            f"scheduling.round_robin_unknown_policy must be one of {sorted(VALID_RR_UNKNOWN_POLICIES)}, "
+            f"got {rr_unknown_policy!r}"
+        )
 
     max_density_norm = _require_positive_float(
         hyb_norm_raw.get("max_density_norm"), "scheduling.hybrid.normalization.max_density_norm"
@@ -671,6 +684,7 @@ def load_config(config_path: Optional[Path] = None) -> AppConfig:
                 rr_quantum_sec=rr_quantum,
                 yellow_sec=yellow_sec,
                 all_red_sec=all_red_sec,
+                initial_all_red_sec=initial_all_red_sec,
                 pcu_green_gain_sec=pcu_gain,
                 wait_green_gain_sec=wait_gain,
             ),
@@ -685,6 +699,7 @@ def load_config(config_path: Optional[Path] = None) -> AppConfig:
         scheduling=SchedulingConfig(
             default_algorithm=default_algo,
             round_robin_skip_empty=rr_skip_empty,
+            round_robin_unknown_policy=rr_unknown_policy,
             normalization=HybridNormalizationConfig(
                 max_density_norm=max_density_norm,
                 max_queued_pcu_norm=max_queued_pcu_norm,

@@ -66,6 +66,7 @@ signal_control:
     rr_quantum_sec: 20.0
     yellow_sec: 3.0
     all_red_sec: 2.0
+    initial_all_red_sec: 2.0
     pcu_green_gain_sec: 2.5
     wait_green_gain_sec: 0.15
   phase_definitions:
@@ -88,6 +89,8 @@ starvation:
 scheduling:
   default_algorithm: "hybrid"
   round_robin_skip_empty: true
+  # Policy for unavailable lane observations in Round Robin: "skip_if_known_demand" | "include" | "always_skip"
+  round_robin_unknown_policy: "skip_if_known_demand"
   hybrid:
     normalization:
       max_density_norm: 1.0

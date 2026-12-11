@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Dict, Optional, Sequence, Tuple
+from typing import AbstractSet, Dict, Optional, Sequence, Tuple
 
 from traffic_streamliner.config import SignalTimingsConfig
 from traffic_streamliner.core.models import (
@@ -18,16 +18,17 @@ from traffic_streamliner.scheduling.base import (
     aggregate_phase_demands,
     build_input_metrics_map,
     clamp_green_duration,
+    resolve_blocked_phases,
     resolve_fallback_phase,
+    summarize_availability_status,
     validate_scheduler_inputs,
 )
 
 
 class PriorityScheduler(BaseScheduler):
-    """Selects the eligible phase with highest instantaneous PCU traffic demand.
+    """Selects the eligible unblocked phase with highest instantaneous PCU traffic demand.
 
-    Strictly independent of starvation aging and multi-intersection coordination,
-    serving as the non-fairness-aware demand baseline.
+    Strictly independent of starvation aging and multi-intersection coordination.
     """
 
     def __init__(self, timings: SignalTimingsConfig) -> None:
@@ -38,8 +39,12 @@ class PriorityScheduler(BaseScheduler):
         return SchedulingAlgorithm.PRIORITY
 
     def _rank_key(self, demand: PhaseDemand) -> Tuple[float, float, int, int]:
-        # Higher demand wins (negated for min()); tie-break deterministically by phase_order_idx.
-        return (-demand.pcu_load, -demand.max_density_score, -demand.queued_count, demand.phase_order_idx)
+        return (
+            -demand.pcu_load,
+            -demand.max_density_score,
+            -demand.queued_count,
+            demand.phase_order_idx,
+        )
 
     def select_phase(
         self,
@@ -48,24 +53,31 @@ class PriorityScheduler(BaseScheduler):
         current_phase_id: Optional[str],
         timestamp_sec: float,
         history: Optional[SchedulingHistory] = None,
+        *,
+        blocked_phases: Optional[AbstractSet[str]] = None,
     ) -> SchedulingDecision:
         validate_scheduler_inputs(snapshot, phases, timestamp_sec)
-        demands = aggregate_phase_demands(snapshot, phases)
-        active = [d for d in demands if d.has_available_observation and d.has_demand]
+        blocked_set = resolve_blocked_phases(snapshot, blocked_phases)
+        demands = aggregate_phase_demands(snapshot, phases, blocked_phases=blocked_set)
+        active = [
+            d
+            for d in demands
+            if (not d.is_blocked) and d.has_available_observation and d.has_demand
+        ]
 
         candidate_scores: Dict[str, float] = {
-            d.phase_id: (d.pcu_load if (d.has_available_observation and d.has_demand) else 0.0)
+            d.phase_id: (
+                d.pcu_load
+                if ((not d.is_blocked) and d.has_available_observation and d.has_demand)
+                else 0.0
+            )
             for d in demands
         }
+        excluded = tuple(sorted(d.phase_id for d in demands if d.is_blocked))
 
         if not active:
-            fallback = resolve_fallback_phase(phases, current_phase_id)
-            any_avail = any(d.has_available_observation for d in demands)
-            status_note = (
-                "all eligible incoming phases confirmed empty"
-                if any_avail
-                else "no available incoming lane observations"
-            )
+            fallback = resolve_fallback_phase(phases, current_phase_id, blocked_phases=blocked_set)
+            status_note = summarize_availability_status(demands)
             return SchedulingDecision(
                 selected_phase_id=fallback.phase_id,
                 green_duration_sec=self._timings.min_green_sec,
@@ -76,6 +88,7 @@ class PriorityScheduler(BaseScheduler):
                 input_metrics=build_input_metrics_map(demands),
                 source_type=snapshot.source_type,
                 metric_precision=snapshot.metric_precision,
+                blocked_phases_excluded=excluded,
                 reason=f"Priority idle fallback to {fallback.phase_id} ({status_note}).",
             )
 
@@ -99,9 +112,10 @@ class PriorityScheduler(BaseScheduler):
             input_metrics=build_input_metrics_map(demands),
             source_type=snapshot.source_type,
             metric_precision=snapshot.metric_precision,
+            blocked_phases_excluded=excluded,
             reason=(
                 f"Priority selected {winner.phase_id} with highest instantaneous demand "
                 f"(pcu={winner.pcu_load:.1f}, density={winner.max_density_score:.3f}, "
-                f"green={green_sec:.1f}s)."
+                f"status={winner.observation_status.value}, green={green_sec:.1f}s)."
             ),
         )
