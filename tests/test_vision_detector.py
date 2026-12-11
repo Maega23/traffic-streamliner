@@ -172,3 +172,69 @@ def test_model_load_and_inference_error_handling() -> None:
 
     with pytest.raises(InferenceError):
         det_infer_err.detect_and_track(np.zeros((0, 0, 3), dtype=np.uint8))
+
+
+def test_temporal_class_stabilizer_preserves_raw_type_and_resets() -> None:
+    cfg = load_config().vision  # class_stabilization.enabled = True, window_size = 5
+    # Track 10 seen as car (0.85), car (0.88), then transient bus (0.46)
+    r0 = _FakeResult(
+        _FakeBoxes(
+            xyxy=np.array([[20, 20, 120, 120]], dtype=np.float32),
+            conf=np.array([0.85], dtype=np.float32),
+            cls=np.array([2], dtype=np.float32),
+            id=np.array([10], dtype=np.float32),
+        )
+    )
+    r1 = _FakeResult(
+        _FakeBoxes(
+            xyxy=np.array([[22, 22, 122, 122]], dtype=np.float32),
+            conf=np.array([0.88], dtype=np.float32),
+            cls=np.array([2], dtype=np.float32),
+            id=np.array([10], dtype=np.float32),
+        )
+    )
+    r2 = _FakeResult(
+        _FakeBoxes(
+            xyxy=np.array([[24, 24, 124, 124]], dtype=np.float32),
+            conf=np.array([0.46], dtype=np.float32),
+            cls=np.array([5], dtype=np.float32),  # transient bus prediction
+            id=np.array([10], dtype=np.float32),
+        )
+    )
+    fake_model = _FakeYOLO([[r0], [r1], [r2]])
+    detector = VehicleDetector(cfg, model_factory=lambda _: fake_model)
+
+    detector.detect_and_track(_dummy_frame(), annotate=False)
+    detector.detect_and_track(_dummy_frame(), annotate=False)
+    res2 = detector.detect_and_track(_dummy_frame(), annotate=False)
+    det = res2.detections[0]
+    assert det.raw_vehicle_type == VehicleType.BUS
+    assert det.vehicle_type == VehicleType.CAR  # stabilized by history
+
+    detector.reset_tracker()
+    # After reset, track 10 starts fresh
+    fake_model._scripted.append([r2])
+    res3 = detector.detect_and_track(_dummy_frame(), annotate=False)
+    assert res3.detections[0].vehicle_type == VehicleType.BUS
+
+
+def test_annotation_stays_within_frame_bounds_and_below_hud() -> None:
+    cfg = load_config().vision
+    # Detection right at top-right corner and bottom-right corner
+    boxes = _FakeBoxes(
+        xyxy=np.array([[580, 2, 639, 50], [590, 320, 638, 359]], dtype=np.float32),
+        conf=np.array([0.92, 0.85], dtype=np.float32),
+        cls=np.array([2, 7], dtype=np.float32),
+        id=np.array([1, 2], dtype=np.float32),
+    )
+    fake_model = _FakeYOLO([[_FakeResult(boxes=boxes)]])
+    detector = VehicleDetector(cfg, model_factory=lambda _: fake_model)
+    frame = _dummy_frame()
+    res = detector.detect_and_track(frame, annotate=True, timestamp_sec=1.0, processing_fps=5.0)
+    assert res.annotated_frame is not None
+    assert res.annotated_frame.shape == frame.shape
+    # Top HUD bar region (x=10..180, y=6..24) must not be painted with bright green label fill
+    hud_patch = res.annotated_frame[8:22, 10:120]
+    # Green box color is (46, 204, 113); ensure green channel isn't dominated by label fill
+    assert not np.any((hud_patch[:, :, 1] == 204) & (hud_patch[:, :, 0] == 46))
+

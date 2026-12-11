@@ -30,6 +30,7 @@ weights/
 *.mov
 *.mkv
 *.webm
+*.ogv
 *.flv
 data/uploads/
 data/outputs/

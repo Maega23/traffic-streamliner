@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional, Set
 import yaml
 
 from traffic_streamliner.core.models import (
+    AnchorPoint,
     Approach,
     PhaseDefinition,
     PhasePlanType,
@@ -119,6 +120,33 @@ class SystemConfig:
 
 
 @dataclass(frozen=True)
+class ByteTrackConfig:
+    track_high_thresh: float
+    track_low_thresh: float
+    new_track_thresh: float
+    track_buffer: int
+    match_thresh: float
+    fuse_score: bool
+
+
+@dataclass(frozen=True)
+class ClassStabilizationConfig:
+    enabled: bool
+    window_size: int
+
+
+@dataclass(frozen=True)
+class LaneAnalysisConfig:
+    anchor_point: AnchorPoint
+    stationary_speed_px_per_sec: float
+    min_stationary_sec: float
+    stop_line_proximity_px: float
+    track_history_size: int
+    track_expiry_sec: float
+    max_lane_overlap_ratio: float
+
+
+@dataclass(frozen=True)
 class VisionConfig:
     model_name: str
     confidence_threshold: float
@@ -129,6 +157,9 @@ class VisionConfig:
     tracker: str
     fail_on_stream_error: bool
     target_classes: Dict[str, int]
+    bytetrack: ByteTrackConfig
+    class_stabilization: ClassStabilizationConfig
+    lane_analysis: LaneAnalysisConfig
 
 
 @dataclass(frozen=True)
@@ -372,6 +403,48 @@ def load_config(config_path: Optional[Path] = None) -> AppConfig:
             raise ConfigError(f"vision.target_classes.{k} must be a non-negative integer, got {v!r}")
         target_classes[str(k)] = v
 
+    bt_raw = _require_mapping(vis_raw, "bytetrack", "vision")
+    bt_high = _require_unit_interval(bt_raw.get("track_high_thresh"), "vision.bytetrack.track_high_thresh")
+    bt_low = _require_unit_interval(bt_raw.get("track_low_thresh"), "vision.bytetrack.track_low_thresh")
+    if bt_low > bt_high:
+        raise ConfigError(
+            f"vision.bytetrack.track_low_thresh ({bt_low}) cannot exceed track_high_thresh ({bt_high})"
+        )
+    bt_new = _require_unit_interval(bt_raw.get("new_track_thresh"), "vision.bytetrack.new_track_thresh")
+    bt_buffer = _require_positive_int(bt_raw.get("track_buffer"), "vision.bytetrack.track_buffer")
+    bt_match = _require_unit_interval(bt_raw.get("match_thresh"), "vision.bytetrack.match_thresh")
+    bt_fuse = _require_bool(bt_raw.get("fuse_score"), "vision.bytetrack.fuse_score")
+
+    stab_raw = _require_mapping(vis_raw, "class_stabilization", "vision")
+    stab_enabled = _require_bool(stab_raw.get("enabled"), "vision.class_stabilization.enabled")
+    stab_window = _require_positive_int(stab_raw.get("window_size"), "vision.class_stabilization.window_size")
+
+    lane_raw = _require_mapping(vis_raw, "lane_analysis", "vision")
+    try:
+        anchor_point = AnchorPoint(str(lane_raw.get("anchor_point")))
+    except ValueError as exc:
+        raise ConfigError(
+            f"Invalid vision.lane_analysis.anchor_point: {lane_raw.get('anchor_point')!r}"
+        ) from exc
+    stat_speed = _require_non_negative_float(
+        lane_raw.get("stationary_speed_px_per_sec"), "vision.lane_analysis.stationary_speed_px_per_sec"
+    )
+    min_stat_sec = _require_non_negative_float(
+        lane_raw.get("min_stationary_sec"), "vision.lane_analysis.min_stationary_sec"
+    )
+    stop_prox = _require_non_negative_float(
+        lane_raw.get("stop_line_proximity_px"), "vision.lane_analysis.stop_line_proximity_px"
+    )
+    hist_size = _require_positive_int(
+        lane_raw.get("track_history_size"), "vision.lane_analysis.track_history_size"
+    )
+    expiry_sec = _require_positive_float(
+        lane_raw.get("track_expiry_sec"), "vision.lane_analysis.track_expiry_sec"
+    )
+    max_overlap = _require_unit_interval(
+        lane_raw.get("max_lane_overlap_ratio"), "vision.lane_analysis.max_lane_overlap_ratio"
+    )
+
     # Density validation
     pcu_raw = _require_mapping(den_raw, "pcu_weights", "density")
     if set(pcu_raw.keys()) != VALID_VEHICLE_TYPES:
@@ -543,6 +616,27 @@ def load_config(config_path: Optional[Path] = None) -> AppConfig:
                 vis_raw.get("fail_on_stream_error"), "vision.fail_on_stream_error"
             ),
             target_classes=target_classes,
+            bytetrack=ByteTrackConfig(
+                track_high_thresh=bt_high,
+                track_low_thresh=bt_low,
+                new_track_thresh=bt_new,
+                track_buffer=bt_buffer,
+                match_thresh=bt_match,
+                fuse_score=bt_fuse,
+            ),
+            class_stabilization=ClassStabilizationConfig(
+                enabled=stab_enabled,
+                window_size=stab_window,
+            ),
+            lane_analysis=LaneAnalysisConfig(
+                anchor_point=anchor_point,
+                stationary_speed_px_per_sec=stat_speed,
+                min_stationary_sec=min_stat_sec,
+                stop_line_proximity_px=stop_prox,
+                track_history_size=hist_size,
+                track_expiry_sec=expiry_sec,
+                max_lane_overlap_ratio=max_overlap,
+            ),
         ),
         density=DensityConfig(
             pcu_weights=pcu_weights,

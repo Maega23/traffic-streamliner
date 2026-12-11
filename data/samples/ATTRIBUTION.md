@@ -1,12 +1,15 @@
-# Sample Traffic Video Attribution
+# Sample Traffic Video Attributions
 
-- **File:** `data/samples/car-detection.mp4` (excluded from Git via `.gitignore` `*.mp4` rule; download via command below if needed)
+## 1. `data/samples/car-detection.mp4` (Phase 3 Regression Clip)
 - **Source Repository:** [intel-iot-devkit/sample-videos](https://github.com/intel-iot-devkit/sample-videos)
 - **Direct Raw URL:** `https://raw.githubusercontent.com/intel-iot-devkit/sample-videos/master/car-detection.mp4`
 - **License:** Creative Commons Attribution 4.0 International (CC-BY-4.0) — [LICENSE](https://github.com/intel-iot-devkit/sample-videos/blob/master/LICENSE)
-- **Stream Metadata (verified):** 768×432, 12.5 FPS, 377 frames (~30.16s), 2,811,553 bytes
+- **Stream Metadata (verified):** 768×432, 12.50 FPS, 377 frames (~30.16s), 2,811,553 bytes
+- **Geometry Note:** Overhead parking-aisle camera; used for Phase 3 detection/tracking regression testing, **not** representative of a 4-way signalized intersection.
 
-## Re-download Command (PowerShell)
-```powershell
-Invoke-WebRequest -Uri "https://raw.githubusercontent.com/intel-iot-devkit/sample-videos/master/car-detection.mp4" -OutFile "data\samples\car-detection.mp4"
-```
+## 2. `data/samples/chiang_mai_intersection.ogv` (Phase 4 Perspective Intersection Clip)
+- **Original File:** [File:A intersection with traffic in Chiang Mai, Thailand.ogv](https://commons.wikimedia.org/wiki/File:A_intersection_with_traffic_in_Chiang_Mai,_Thailand.ogv)
+- **Direct Original URL:** `https://upload.wikimedia.org/wikipedia/commons/2/21/A_intersection_with_traffic_in_Chiang_Mai%2C_Thailand.ogv`
+- **License:** Creative Commons Attribution-ShareAlike 4.0 International (CC BY-SA 4.0)
+- **Stream Metadata (verified):** 1920×1080, 29.97 FPS, 434 frames (~14.48s), 34,524,975 bytes
+- **Geometry Note:** Street-level perspective view of a signalized intersection containing cars, motorcycles, pickup trucks, and vans/buses (`configs/lanes_intersection_chiangmai.json`, `bottom_center` anchor). Because it is filmed from one corner at street level rather than a bird's-eye view, the far West approach behind the median has limited visibility compared to the primary incoming North/East approaches and South discharge zone.

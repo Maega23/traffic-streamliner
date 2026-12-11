@@ -22,6 +22,25 @@ vision:
     motorcycle: 3
     bus: 5
     truck: 7
+  bytetrack:
+    track_high_thresh: 0.35
+    track_low_thresh: 0.10
+    new_track_thresh: 0.45
+    track_buffer: 30
+    match_thresh: 0.80
+    fuse_score: true
+  class_stabilization:
+    enabled: true
+    window_size: 5
+  lane_analysis:
+    # "bottom_center" for perspective cameras; "center" for overhead/aerial views
+    anchor_point: "bottom_center"
+    stationary_speed_px_per_sec: 12.0
+    min_stationary_sec: 1.5
+    stop_line_proximity_px: 18.0
+    track_history_size: 30
+    track_expiry_sec: 3.0
+    max_lane_overlap_ratio: 0.0
 
 density:
   pcu_weights:

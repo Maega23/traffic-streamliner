@@ -119,19 +119,22 @@ def main() -> int:
         cv2.destroyAllWindows()
 
     print("\n=== Phase 3 Detection & Tracking Summary ===")
-    print(f"Source:                  {summary.source_label}")
-    print(f"Source FPS:              {summary.source_fps:.2f}")
-    print(f"Raw Frames Read:         {summary.raw_frames_read}")
-    print(f"Processed Frames:        {summary.processed_frames}")
-    print(f"Total Elapsed (wall):    {summary.total_elapsed_sec:.2f} s")
-    print(f"Processing Speed:        {summary.processing_fps:.2f} FPS")
-    print(f"Avg Inference Latency:   {summary.avg_inference_latency_ms:.2f} ms/frame")
+    print(f"Source:                           {summary.source_label}")
+    print(f"Source FPS:                       {summary.source_fps:.2f} (fallback={summary.used_fallback_fps})")
+    print(f"Timestamp Mode:                   {summary.timestamp_source}")
+    print(f"Termination Reason:               {summary.termination_reason.value}")
+    print(f"Raw Frames Read:                  {summary.raw_frames_read}")
+    print(f"Processed Frames:                 {summary.processed_frames}")
+    print(f"Total Elapsed (wall):             {summary.total_elapsed_sec:.2f} s")
+    print(f"Processing Speed:                 {summary.processing_fps:.2f} FPS")
+    print(f"Avg Inference Latency:            {summary.avg_inference_latency_ms:.2f} ms/frame")
     if len(latencies_ms) > 1:
         steady_avg = sum(latencies_ms[1:]) / len(latencies_ms[1:])
-        print(f"Steady-State Latency:    {steady_avg:.2f} ms/frame (excluding frame 0 warmup)")
-    print(f"Unique Tracked Vehicles: {summary.unique_tracked_vehicles}")
-    print(f"Untracked Detections:    {summary.total_untracked_detections}")
-    print(f"Unique Counts by Class:  {summary.vehicle_type_unique_counts}")
+        print(f"Steady-State Latency:             {steady_avg:.2f} ms/frame (excluding frame 0 warmup)")
+    print(f"Unique Track IDs Observed:        {summary.unique_track_ids_observed}")
+    print(f"Estimated Unique Vehicles:        {summary.estimated_unique_physical_vehicles} (estimate; affected by ID switches/misses)")
+    print(f"Untracked Detections:             {summary.total_untracked_detections}")
+    print(f"Unique Tracked Counts by Class:   {summary.vehicle_type_unique_counts}")
     return 0
 
 

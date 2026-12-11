@@ -78,12 +78,32 @@ class Approach(str, Enum):
     WEST = "W"
 
 
+class AnchorPoint(str, Enum):
+    """Bounding-box reference point used for lane ROI containment."""
+
+    BOTTOM_CENTER = "bottom_center"
+    CENTER = "center"
+
+
+class TerminationReason(str, Enum):
+    """Explicit outcome reason for a video or camera pipeline session."""
+
+    NORMAL_EOF = "normal_eof"
+    USER_STOPPED = "user_stopped"
+    MAX_FRAMES_REACHED = "max_frames_reached"
+    PREMATURE_DECODE_FAILURE = "premature_decode_failure"
+    STREAM_ERROR = "stream_error"
+
+
 @dataclass(frozen=True)
 class VehicleDetection:
     """Single tracked or untracked vehicle bounding box emitted by the vision pipeline.
 
     `track_id` is `None` when the tracker could not assign a persistent ID; callers
     must never fabricate IDs or count `track_id is None` entries as unique vehicles.
+    `raw_vehicle_type` preserves the single-frame YOLO prediction while `vehicle_type`
+    holds the temporally stabilized classification (equal to `raw_vehicle_type` when
+    stabilization is disabled or unavailable).
     """
 
     track_id: Optional[int]
@@ -92,11 +112,28 @@ class VehicleDetection:
     bbox_xyxy: Tuple[int, int, int, int]
     center_xy: Tuple[float, float]
     lane_id: Optional[str] = None
+    raw_vehicle_type: Optional[VehicleType] = None
+
+    def __post_init__(self) -> None:
+        if self.raw_vehicle_type is None:
+            object.__setattr__(self, "raw_vehicle_type", self.vehicle_type)
 
     @property
     def is_tracked(self) -> bool:
         """Return True only when a valid persistent tracking ID was assigned."""
         return self.track_id is not None
+
+    @property
+    def bottom_center_xy(self) -> Tuple[float, float]:
+        """Return bounding-box bottom-center coordinate (preferred for perspective views)."""
+        x1, _, x2, y2 = self.bbox_xyxy
+        return ((x1 + x2) / 2.0, float(y2))
+
+    def anchor_xy(self, mode: AnchorPoint = AnchorPoint.BOTTOM_CENTER) -> Tuple[float, float]:
+        """Return the configured anchor coordinate for lane ROI mapping."""
+        if mode == AnchorPoint.CENTER:
+            return self.center_xy
+        return self.bottom_center_xy
 
 
 @dataclass(frozen=True)
