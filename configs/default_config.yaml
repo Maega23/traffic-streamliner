@@ -1,0 +1,107 @@
+# Traffic Streamliner Default Configuration
+# All weights, thresholds, timing parameters, and PCU values are configurable here.
+
+system:
+  project_name: "Traffic Streamliner"
+  prototype_mode: true
+  device: "cpu"
+  default_seed: 42
+  benchmark_seeds: [42, 101, 2026]
+
+vision:
+  model_name: "yolov8n.pt"
+  confidence_threshold: 0.35
+  iou_threshold: 0.45
+  frame_stride: 2
+  resize_width: 640
+  resize_height: 360
+  tracker: "bytetrack.yaml"
+  fail_on_stream_error: true
+  target_classes:
+    car: 2
+    motorcycle: 3
+    bus: 5
+    truck: 7
+
+density:
+  pcu_weights:
+    car: 1.0
+    motorcycle: 0.5
+    bus: 2.5
+    truck: 3.0
+  default_lane_capacity_pcu: 12.0
+  congestion_thresholds:
+    low_max: 0.35
+    moderate_max: 0.70
+  history_window_size: 120
+
+signal_control:
+  # Supported options: "4_approach" (default: N, S, E, W individually) or "2_phase" (NS, EW)
+  phase_plan: "4_approach"
+  timings:
+    min_green_sec: 10.0
+    max_green_sec: 60.0
+    fixed_green_sec: 30.0
+    rr_quantum_sec: 20.0
+    yellow_sec: 3.0
+    all_red_sec: 2.0
+    pcu_green_gain_sec: 2.5
+    wait_green_gain_sec: 0.15
+  phase_definitions:
+    4_approach:
+      PHASE_N: ["N"]
+      PHASE_S: ["S"]
+      PHASE_E: ["E"]
+      PHASE_W: ["W"]
+    2_phase:
+      PHASE_NS: ["N", "S"]
+      PHASE_EW: ["E", "W"]
+
+starvation:
+  enabled: true
+  max_wait_sec: 90.0
+  aging_exponent: 1.5
+  # Priority trigger mode: safely transitions only after min_green_sec, yellow_sec, and all_red_sec
+  trigger_mode: "safe_priority_trigger"
+
+scheduling:
+  default_algorithm: "hybrid"
+  round_robin_skip_empty: true
+  hybrid:
+    normalization:
+      max_density_norm: 1.0
+      max_queued_pcu_norm: 15.0
+    weights:
+      density: 0.35
+      queue: 0.25
+      aging: 0.30
+      backpressure: 0.20
+      green_wave: 0.10
+
+coordination:
+  enabled: true
+  spillback_threshold: 0.80
+  backpressure_green_reduction_factor: 0.45
+  green_wave_lookahead_sec: 12.0
+
+simulation:
+  tick_dt_sec: 0.5
+  saturation_flow_pcu_per_sec: 0.60
+  default_arrival_rates_vpm:
+    N: 16.0
+    S: 12.0
+    E: 10.0
+    W: 6.0
+  vehicle_type_probabilities:
+    car: 0.72
+    motorcycle: 0.15
+    bus: 0.06
+    truck: 0.07
+
+storage:
+  db_path: "data/traffic_streamliner.db"
+
+web:
+  host: "127.0.0.1"
+  port: 5000
+  debug: false

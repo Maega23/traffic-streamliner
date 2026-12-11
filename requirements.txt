@@ -1,0 +1,16 @@
+# Core scientific & data libraries
+numpy>=1.24.0,<2.0.0
+pandas>=2.0.0
+PyYAML>=6.0.1
+
+# Computer vision (CPU-compatible YOLOv8 + OpenCV + tracking)
+ultralytics>=8.1.0
+opencv-python>=4.8.0
+lapx>=0.5.5
+
+# Web backend
+Flask>=3.0.0
+Werkzeug>=3.0.0
+
+# Testing & development
+pytest>=7.4.0

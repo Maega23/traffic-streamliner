@@ -1,0 +1,40 @@
+{
+  "network_name": "grid_2x2",
+  "description": "Four connected 4-way intersections in a 2x2 arterial grid for spillback and green-wave coordination",
+  "intersections": [
+    {
+      "id": "I1",
+      "label": "North-West",
+      "grid_pos": [0, 0],
+      "arrival_rates_vpm": {"N": 18.0, "S": 6.0, "E": 8.0, "W": 16.0}
+    },
+    {
+      "id": "I2",
+      "label": "North-East",
+      "grid_pos": [1, 0],
+      "arrival_rates_vpm": {"N": 14.0, "S": 6.0, "E": 12.0, "W": 6.0}
+    },
+    {
+      "id": "I3",
+      "label": "South-West",
+      "grid_pos": [0, 1],
+      "arrival_rates_vpm": {"N": 6.0, "S": 14.0, "E": 8.0, "W": 14.0}
+    },
+    {
+      "id": "I4",
+      "label": "South-East",
+      "grid_pos": [1, 1],
+      "arrival_rates_vpm": {"N": 6.0, "S": 16.0, "E": 18.0, "W": 6.0}
+    }
+  ],
+  "links": [
+    {"from_id": "I1", "from_approach": "W", "to_id": "I2", "to_approach": "W", "transit_time_sec": 6.0, "capacity_pcu": 12.0},
+    {"from_id": "I2", "from_approach": "E", "to_id": "I1", "to_approach": "E", "transit_time_sec": 6.0, "capacity_pcu": 12.0},
+    {"from_id": "I1", "from_approach": "N", "to_id": "I3", "to_approach": "N", "transit_time_sec": 6.0, "capacity_pcu": 12.0},
+    {"from_id": "I3", "from_approach": "S", "to_id": "I1", "to_approach": "S", "transit_time_sec": 6.0, "capacity_pcu": 12.0},
+    {"from_id": "I2", "from_approach": "N", "to_id": "I4", "to_approach": "N", "transit_time_sec": 6.0, "capacity_pcu": 12.0},
+    {"from_id": "I4", "from_approach": "S", "to_id": "I2", "to_approach": "S", "transit_time_sec": 6.0, "capacity_pcu": 12.0},
+    {"from_id": "I3", "from_approach": "W", "to_id": "I4", "to_approach": "W", "transit_time_sec": 6.0, "capacity_pcu": 12.0},
+    {"from_id": "I4", "from_approach": "E", "to_id": "I3", "to_approach": "E", "transit_time_sec": 6.0, "capacity_pcu": 12.0}
+  ]
+}
