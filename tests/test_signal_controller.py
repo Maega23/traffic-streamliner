@@ -447,10 +447,34 @@ def test_stale_state_prevention_fallback_tiers_override_flags_and_incremental_hi
     assert st17.pending_phase_id == "PHASE_W"  # tier 0 (confirmed_demand) chosen over PHASE_S (confirmed_empty)!
     assert st17.executed_decision is not None and st17.executed_decision.controller_override is True
 
-    # Bounded history retention + incremental cursor retrieval
+    # Bounded history retention + incremental cursor retrieval with truncation detection
     ctrl2.advance_to(25.0)
     assert ctrl2.total_transition_count >= 4
     assert len(ctrl2.transition_history) == 2
     ev_tail, cursor = ctrl2.get_transitions_since(last_sequence_id=ctrl2.total_transition_count - 1)
     assert len(ev_tail) == 1
     assert cursor == ctrl2.total_transition_count
+
+    batch_truncated = ctrl2.get_transition_batch_since(0)
+    assert batch_truncated.truncated is True
+    assert batch_truncated.dropped_count >= 2
+    with pytest.raises(ControllerInputError, match="truncated"):
+        ctrl2.get_transitions_since(0, raise_on_truncation=True)
+
+    # Distinct audit durations: recommended vs initial committed vs revised target vs actual executed
+    ctrl3 = SignalController.from_config("I_AUDIT", cfg.signal_control)
+    ctrl3.advance_to(2.0, recommendation=_rec("PHASE_N", 20.0))
+    st_init = ctrl3.get_state()
+    assert st_init.initial_committed_green_sec == pytest.approx(20.0)
+    # Same-phase extension raises revised target to 35.0s without altering initial_committed (20.0s)
+    ctrl3.advance_to(17.0, recommendation=_rec("PHASE_N", 20.0))
+    st_ext = ctrl3.get_state()
+    assert st_ext.initial_committed_green_sec == pytest.approx(20.0)
+    assert st_ext.revised_green_target_sec == pytest.approx(35.0)
+    # Transition to YELLOW at t=37.0s records all 4 values distinctly
+    ctrl3.advance_to(37.0)
+    yel_ev = ctrl3.transition_history[-1]
+    assert yel_ev.recommended_green_sec == pytest.approx(20.0)
+    assert yel_ev.initial_committed_green_sec == pytest.approx(20.0)
+    assert yel_ev.revised_green_target_sec == pytest.approx(35.0)
+    assert yel_ev.actual_green_sec == pytest.approx(35.0)

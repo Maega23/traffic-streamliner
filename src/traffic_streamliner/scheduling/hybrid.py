@@ -88,7 +88,7 @@ class HybridAdaptiveScheduler(BaseScheduler):
             if demand.max_aging_score > 0.0:
                 aging_norm = min(1.0, demand.max_aging_score)
             else:
-                wait_ratio = min(1.0, demand.max_queued_wait_sec / self._starv_cfg.max_wait_sec)
+                wait_ratio = min(1.0, demand.max_oldest_queued_wait_sec / self._starv_cfg.max_wait_sec)
                 aging_norm = min(1.0, wait_ratio ** self._starv_cfg.aging_exponent)
         else:
             aging_norm = 0.0
@@ -131,7 +131,7 @@ class HybridAdaptiveScheduler(BaseScheduler):
 
     def compute_green_duration(self, demand: PhaseDemand, backpressure_norm: float) -> float:
         """Compute bounded dynamic green duration adjusted for downstream backpressure."""
-        capped_wait = min(demand.max_queued_wait_sec, self._starv_cfg.max_wait_sec)
+        capped_wait = min(demand.max_oldest_queued_wait_sec, self._starv_cfg.max_wait_sec)
         base_duration = clamp_green_duration(
             self._timings.min_green_sec
             + self._timings.pcu_green_gain_sec * demand.pcu_load
@@ -152,13 +152,13 @@ class HybridAdaptiveScheduler(BaseScheduler):
         factors: HybridFactorBreakdown,
     ) -> Tuple[int, float, float, float, float, int]:
         starved_rank = 0 if factors.starvation_triggered else 1
-        wait_rank = -demand.max_queued_wait_sec if factors.starvation_triggered else 0.0
+        wait_rank = -demand.max_oldest_queued_wait_sec if factors.starvation_triggered else 0.0
         return (
             starved_rank,
             wait_rank,
             -factors.weighted_score,
             -demand.pcu_load,
-            -demand.max_queued_wait_sec,
+            -demand.max_oldest_queued_wait_sec,
             demand.phase_order_idx,
         )
 

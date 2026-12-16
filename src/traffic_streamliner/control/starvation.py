@@ -8,8 +8,8 @@ Safety & Scope Notice:
   constraints such as `min_green_sec`, `max_green_sec`, `yellow_sec`, and `all_red_sec`).
 - Monitors scheduling-eligible `LaneRole.INCOMING` lanes only.
 - Never fabricates waiting times for unavailable observations, untracked CV detections,
-  or missing arrival telemetry, and never overrides blocked-phase restrictions or FSM
-  clearance intervals.
+  or missing arrival telemetry, and never counts unobserved occlusion gaps as verified
+  stationary waiting time.
 """
 
 from __future__ import annotations
@@ -22,6 +22,7 @@ from typing import AbstractSet, Deque, Dict, List, Optional, Sequence, Set, Tupl
 
 from traffic_streamliner.config import VALID_STARVATION_MODES, StarvationConfig
 from traffic_streamliner.core.models import (
+    Approach,
     IntersectionSnapshot,
     LaneRole,
     LaneState,
@@ -29,6 +30,8 @@ from traffic_streamliner.core.models import (
     PhaseDefinition,
     SourceType,
 )
+
+VALID_APPROACH_SET: Set[str] = {a.value for a in Approach}
 
 
 class StarvationError(ValueError):
@@ -85,6 +88,7 @@ class LaneStarvationStatus:
     queued_pcu: float
     scheduling_eligible: bool
     observation_available: bool
+    wait_basis: str = "unavailable"
 
 
 @dataclass(frozen=True)
@@ -107,6 +111,18 @@ class StarvationEvent:
     blocked: bool
     resolution_status: StarvationResolutionStatus
     resolution_reason: str
+    wait_basis: str = "unavailable"
+
+
+@dataclass(frozen=True)
+class IncrementalEventBatch:
+    """Cursor-aware starvation event batch with explicit truncation & gap reporting."""
+
+    events: List[StarvationEvent]
+    next_cursor: int
+    truncated: bool
+    dropped_count: int
+    earliest_retained_sequence_id: Optional[int]
 
 
 @dataclass(frozen=True)
@@ -152,12 +168,18 @@ class StarvationSnapshotResult:
     all_starved_phases_including_blocked: List[StarvedPhaseRank]
     new_events: List[StarvationEvent]
     enriched_snapshot: IntersectionSnapshot
+    effective_blocked_phases: Tuple[str, ...] = ()
 
 
 @dataclass
 class _LaneEpisodeMemory:
     """Minimal per-lane episode memory retained across consecutive observations."""
 
+    approach: str = ""
+    phase_id: Optional[str] = None
+    last_source_type: SourceType = SourceType.SIMULATION
+    last_metric_precision: MetricPrecision = MetricPrecision.MEASURED
+    last_eligible: bool = True
     active_episode: bool = False
     occluded: bool = False
     trigger_timestamp_sec: Optional[float] = None
@@ -224,6 +246,8 @@ class StarvationMonitor:
         if not intersection_id or not str(intersection_id).strip():
             raise StarvationError("intersection_id must be a non-empty string")
         self._validate_config(starvation_config)
+        if phases is not None:
+            self._validate_phases(phases)
         if max_event_history is not None:
             if isinstance(max_event_history, bool) or not isinstance(max_event_history, int) or max_event_history <= 0:
                 raise StarvationError(
@@ -258,6 +282,39 @@ class StarvationMonitor:
                 f"starvation.trigger_mode must be one of {sorted(VALID_STARVATION_MODES)}, got {cfg.trigger_mode!r}"
             )
 
+    @staticmethod
+    def _validate_phases(phases: Sequence[PhaseDefinition]) -> Dict[str, str]:
+        if not phases:
+            raise StarvationError("phases sequence cannot be empty when provided")
+        seen_ids: Set[str] = set()
+        seen_approaches: Dict[str, str] = {}
+        for phase in phases:
+            if not isinstance(phase, PhaseDefinition) or not phase.phase_id:
+                raise StarvationError("All phases must be PhaseDefinition instances with non-empty phase_id")
+            if phase.phase_id in seen_ids:
+                raise StarvationError(f"Duplicate phase_id '{phase.phase_id}' in StarvationMonitor phases")
+            seen_ids.add(phase.phase_id)
+            if not phase.approaches:
+                raise StarvationError(f"Phase '{phase.phase_id}' must define at least one approach")
+            for app in phase.approaches:
+                if app not in VALID_APPROACH_SET:
+                    raise StarvationError(
+                        f"Phase '{phase.phase_id}' contains invalid approach '{app}'; "
+                        f"allowed: {sorted(VALID_APPROACH_SET)}"
+                    )
+                if app in seen_approaches:
+                    raise StarvationError(
+                        f"Approach '{app}' mapped to multiple phases ('{seen_approaches[app]}' and '{phase.phase_id}')"
+                    )
+                seen_approaches[app] = phase.phase_id
+            if phase.phase_id in phase.conflicting_phases:
+                raise StarvationError(f"Phase '{phase.phase_id}' cannot conflict with itself")
+        for phase in phases:
+            for cid in phase.conflicting_phases:
+                if cid not in seen_ids:
+                    raise StarvationError(f"Phase '{phase.phase_id}' references unknown conflict '{cid}'")
+        return seen_approaches
+
     @classmethod
     def from_config(
         cls,
@@ -275,6 +332,10 @@ class StarvationMonitor:
         )
 
     @property
+    def intersection_id(self) -> str:
+        return self._intersection_id
+
+    @property
     def event_history(self) -> List[StarvationEvent]:
         return list(self._event_history)
 
@@ -282,14 +343,47 @@ class StarvationMonitor:
     def total_event_count(self) -> int:
         return self._event_seq
 
-    def get_events_since(self, last_sequence_id: int = 0) -> Tuple[List[StarvationEvent], int]:
-        """Return retained events with `sequence_id > last_sequence_id` and current cursor."""
+    def get_event_batch_since(self, last_sequence_id: int = 0) -> IncrementalEventBatch:
+        """Return events with `sequence_id > last_sequence_id` and explicit truncation/gap info."""
         if isinstance(last_sequence_id, bool) or not isinstance(last_sequence_id, int) or last_sequence_id < 0:
             raise StarvationInputError(
                 f"last_sequence_id must be a non-negative integer, got {last_sequence_id!r}"
             )
-        events = [ev for ev in self._event_history if ev.sequence_id > last_sequence_id]
-        return events, self._event_seq
+        retained = list(self._event_history)
+        earliest_seq = retained[0].sequence_id if retained else None
+        truncated = False
+        dropped_count = 0
+        if self._event_seq > last_sequence_id:
+            if earliest_seq is None:
+                truncated = True
+                dropped_count = self._event_seq - last_sequence_id
+            elif last_sequence_id + 1 < earliest_seq:
+                truncated = True
+                dropped_count = earliest_seq - (last_sequence_id + 1)
+
+        events = [ev for ev in retained if ev.sequence_id > last_sequence_id]
+        return IncrementalEventBatch(
+            events=events,
+            next_cursor=self._event_seq,
+            truncated=truncated,
+            dropped_count=dropped_count,
+            earliest_retained_sequence_id=earliest_seq,
+        )
+
+    def get_events_since(
+        self,
+        last_sequence_id: int = 0,
+        *,
+        raise_on_truncation: bool = False,
+    ) -> Tuple[List[StarvationEvent], int]:
+        """Return retained events with `sequence_id > last_sequence_id` and current cursor."""
+        batch = self.get_event_batch_since(last_sequence_id)
+        if raise_on_truncation and batch.truncated:
+            raise StarvationInputError(
+                f"Starvation event history truncated: cursor={last_sequence_id}, "
+                f"earliest_retained={batch.earliest_retained_sequence_id}, dropped={batch.dropped_count}"
+            )
+        return batch.events, batch.next_cursor
 
     def reset(self) -> None:
         """Clear all tracked episodes, timestamps, statuses, and events for reproducible sessions."""
@@ -323,6 +417,7 @@ class StarvationMonitor:
             blocked=status.blocked,
             resolution_status=status.resolution_status,
             resolution_reason=status.resolution_reason,
+            wait_basis=status.wait_basis,
         )
         self._event_history.append(ev)
         out_events.append(ev)
@@ -331,6 +426,10 @@ class StarvationMonitor:
     def _validate_lane_state(lane_id: str, st: LaneState, snapshot_ts: float) -> None:
         if not isinstance(st, LaneState):
             raise StarvationInputError(f"lane_states[{lane_id!r}] must be a LaneState instance")
+        if st.approach not in VALID_APPROACH_SET:
+            raise StarvationInputError(
+                f"Lane '{lane_id}' has invalid approach '{st.approach}'; allowed: {sorted(VALID_APPROACH_SET)}"
+            )
         occ = _validate_non_negative_int(st.current_occupancy_count, f"lane_states[{lane_id}].current_occupancy_count")
         queued = _validate_non_negative_int(st.queued_count, f"lane_states[{lane_id}].queued_count")
         _validate_non_negative_int(st.cumulative_count, f"lane_states[{lane_id}].cumulative_count")
@@ -357,6 +456,14 @@ class StarvationMonitor:
             _validate_finite_non_negative(
                 st.measured_avg_queued_wait_sec, f"lane_states[{lane_id}].measured_avg_queued_wait_sec"
             )
+        if st.estimated_max_queued_wait_sec is not None:
+            _validate_finite_non_negative(
+                st.estimated_max_queued_wait_sec, f"lane_states[{lane_id}].estimated_max_queued_wait_sec"
+            )
+        if st.oldest_queued_wait_sec is not None:
+            _validate_finite_non_negative(
+                st.oldest_queued_wait_sec, f"lane_states[{lane_id}].oldest_queued_wait_sec"
+            )
         if st.oldest_queued_arrival_sec is not None:
             arr_ts = _validate_finite_non_negative(
                 st.oldest_queued_arrival_sec, f"lane_states[{lane_id}].oldest_queued_arrival_sec"
@@ -368,48 +475,63 @@ class StarvationMonitor:
                 )
 
     @staticmethod
-    def _extract_oldest_queued_wait(st: LaneState, snapshot_ts: float) -> Tuple[Optional[float], str]:
-        """Extract oldest currently queued vehicle wait strictly without fabricating missing telemetry.
+    def _extract_oldest_queued_wait(st: LaneState, snapshot_ts: float) -> Tuple[Optional[float], str, str]:
+        """Extract `(wait_sec, resolution_note, wait_basis)` without fabricating or counting unobserved gaps.
 
         Rules:
-        - `observation_available == False`: return `(None, "observation_unavailable")`.
-        - `queued_count == 0`: return `(0.0, "empty_queue")`.
-        - Simulation (`SourceType.SIMULATION`): uses ONLY `measured_max_queued_wait_sec` or
-          `timestamp_sec - oldest_queued_arrival_sec`. Never substitutes `measured_avg_queued_wait_sec`,
-          travel time, or red duration.
-        - Video (`SourceType.VIDEO`): uses `timestamp_sec - oldest_queued_arrival_sec`, else CV
-          tracked queued wait (`st.queued_wait_time_sec` when `> 0.0`). If untracked (`0.0` and
-          no arrival timestamp while `queued_count > 0`), returns `(None, "missing_arrival_or_untracked")`.
+        - `observation_available == False`: `(None, "observation_unavailable", "unavailable")`.
+        - `queued_count == 0`: `(0.0, "empty_queue", "empty_queue")`.
+        - Simulation (`SourceType.SIMULATION` / `MEASURED`):
+          uses ONLY `measured_max_queued_wait_sec` (`wait_basis="measured_oldest_wait"`) or
+          `timestamp_sec - oldest_queued_arrival_sec` (`wait_basis="measured_oldest_arrival"`).
+          Never substitutes `measured_avg_queued_wait_sec`, travel time, or signal red duration.
+        - Video (`SourceType.VIDEO` / `ESTIMATED`):
+          1. Prefer `estimated_max_queued_wait_sec` (verified stationary duration, excluding
+             unobserved occlusion intervals): `wait_basis="verified_stationary_duration"`.
+          2. Else if `queued_wait_time_sec > 0.0` (verified stationary duration): `wait_basis="verified_stationary_duration"`.
+          3. Else if `oldest_queued_arrival_sec is not None`: `wait_basis="elapsed_since_estimated_arrival"`.
+          4. Else: `(None, "missing_video_arrival_or_untracked", "unavailable")`.
         """
         if not st.observation_available:
-            return None, "observation_unavailable"
+            return None, "observation_unavailable", "unavailable"
         if st.queued_count == 0:
-            return 0.0, "empty_queue"
+            return 0.0, "empty_queue", "empty_queue"
 
         if st.source_type == SourceType.SIMULATION or st.metric_precision == MetricPrecision.MEASURED:
             if st.measured_max_queued_wait_sec is not None:
-                return float(st.measured_max_queued_wait_sec), "measured_max_queued_wait"
+                return float(st.measured_max_queued_wait_sec), "measured_max_queued_wait", "measured_oldest_wait"
             if st.oldest_queued_arrival_sec is not None:
-                return max(0.0, snapshot_ts - float(st.oldest_queued_arrival_sec)), "measured_oldest_arrival"
-            return None, "missing_measured_oldest_wait"
+                return max(0.0, snapshot_ts - float(st.oldest_queued_arrival_sec)), "measured_oldest_arrival", "measured_oldest_wait"
+            return None, "missing_measured_oldest_wait", "unavailable"
 
-        # Video-derived (ESTIMATED)
-        if st.oldest_queued_arrival_sec is not None:
-            return max(0.0, snapshot_ts - float(st.oldest_queued_arrival_sec)), "estimated_oldest_tracked_arrival"
+        # Video-derived (ESTIMATED): prefer verified stationary duration over raw arrival elapsed
+        if st.estimated_max_queued_wait_sec is not None:
+            return (
+                float(st.estimated_max_queued_wait_sec),
+                "estimated_verified_stationary_duration",
+                "verified_stationary_duration",
+            )
         if st.queued_wait_time_sec > 0.0:
-            return float(st.queued_wait_time_sec), "estimated_tracked_stationary_duration"
-        return None, "missing_video_arrival_or_untracked"
+            return (
+                float(st.queued_wait_time_sec),
+                "estimated_tracked_stationary_duration",
+                "verified_stationary_duration",
+            )
+        if st.oldest_queued_arrival_sec is not None:
+            return (
+                max(0.0, snapshot_ts - float(st.oldest_queued_arrival_sec)),
+                "estimated_elapsed_since_arrival",
+                "elapsed_since_estimated_arrival",
+            )
+        return None, "missing_video_arrival_or_untracked", "unavailable"
 
     def _resolve_phase_map(self, phases: Optional[Sequence[PhaseDefinition]]) -> Dict[str, str]:
-        """Map approach identifier -> phase_id."""
-        active_phases = tuple(phases) if phases is not None else self._phases
-        if not active_phases:
-            return {}
-        mapping: Dict[str, str] = {}
-        for p in active_phases:
-            for app in p.approaches:
-                mapping[app] = p.phase_id
-        return mapping
+        """Validate phase definitions and map approach identifier -> phase_id."""
+        if phases is not None:
+            return self._validate_phases(phases)
+        if self._phases is not None:
+            return self._validate_phases(self._phases)
+        return {}
 
     def evaluate_snapshot(
         self,
@@ -421,12 +543,16 @@ class StarvationMonitor:
         """Evaluate starvation across eligible incoming lanes and return an enriched snapshot copy.
 
         Does not mutate the input `snapshot` or its original `LaneState` objects.
-        Note: Passing an active `GREEN` phase in `snapshot.active_phase_id` never clears or
-        resets queued wait times by itself; starvation resolves only once verified observations
-        confirm cleared queue (`queued_count == 0`) or oldest wait dropping below `max_wait_sec`.
+        Propagates `effective_blocked_phases` and `oldest_queued_wait_sec` onto `enriched_snapshot`,
+        and retains unknown/occluded status if a previously monitored eligible lane is omitted.
         """
         if not isinstance(snapshot, IntersectionSnapshot):
             raise StarvationInputError("snapshot must be an IntersectionSnapshot instance")
+        if snapshot.intersection_id != self._intersection_id:
+            raise StarvationInputError(
+                f"Snapshot intersection_id '{snapshot.intersection_id}' does not match "
+                f"StarvationMonitor intersection_id '{self._intersection_id}'"
+            )
         ts = _validate_finite_non_negative(snapshot.timestamp_sec, "snapshot.timestamp_sec")
         if self._last_timestamp_sec is not None and ts < self._last_timestamp_sec - 1e-9:
             raise StarvationInputError(
@@ -436,14 +562,33 @@ class StarvationMonitor:
 
         active_phases = tuple(phases) if phases is not None else self._phases
         approach_to_phase = self._resolve_phase_map(active_phases)
+        valid_phase_ids: Optional[Set[str]] = (
+            {p.phase_id for p in active_phases} if active_phases is not None else None
+        )
 
         blocked_set: Set[str] = set(snapshot.blocked_phases)
         if blocked_phases is not None:
             blocked_set.update(blocked_phases)
+        if valid_phase_ids is not None:
+            unknown_blocked = blocked_set - valid_phase_ids
+            if unknown_blocked:
+                raise StarvationInputError(
+                    f"Unknown phase identifier(s) in blocked_phases: {sorted(unknown_blocked)}"
+                )
 
         for lane_id, st in snapshot.lane_states.items():
             self._validate_lane_state(lane_id, st, ts)
+            if (
+                approach_to_phase
+                and st.lane_role == LaneRole.INCOMING
+                and st.scheduling_eligible
+                and st.approach not in approach_to_phase
+            ):
+                raise StarvationInputError(
+                    f"Eligible incoming lane '{lane_id}' (approach='{st.approach}') has no mapped phase"
+                )
 
+        effective_blocked = tuple(sorted(blocked_set))
         self._last_timestamp_sec = ts
         new_events: List[StarvationEvent] = []
         statuses: Dict[str, LaneStarvationStatus] = {}
@@ -455,6 +600,11 @@ class StarvationMonitor:
             is_eligible = st.lane_role == LaneRole.INCOMING and st.scheduling_eligible
             is_blocked = phase_id is not None and phase_id in blocked_set
             mem = self._episodes.setdefault(lane_id, _LaneEpisodeMemory())
+            mem.approach = st.approach
+            mem.phase_id = phase_id
+            mem.last_source_type = st.source_type
+            mem.last_metric_precision = st.metric_precision
+            mem.last_eligible = is_eligible
 
             if not is_eligible:
                 status = LaneStarvationStatus(
@@ -476,13 +626,19 @@ class StarvationMonitor:
                     queued_pcu=st.queued_pcu if st.observation_available else 0.0,
                     scheduling_eligible=False,
                     observation_available=st.observation_available,
+                    wait_basis="not_eligible",
                 )
                 statuses[lane_id] = status
-                enriched_lanes[lane_id] = replace(st, aging_score=0.0, starvation_triggered=False)
+                enriched_lanes[lane_id] = replace(
+                    st,
+                    aging_score=0.0,
+                    starvation_triggered=False,
+                    oldest_queued_wait_sec=None,
+                )
                 continue
 
             if not self._cfg.enabled:
-                wait_val, _ = self._extract_oldest_queued_wait(st, ts)
+                wait_val, _, w_basis = self._extract_oldest_queued_wait(st, ts)
                 mem.active_episode = False
                 mem.occluded = False
                 mem.trigger_timestamp_sec = None
@@ -506,15 +662,20 @@ class StarvationMonitor:
                     queued_pcu=st.queued_pcu if st.observation_available else 0.0,
                     scheduling_eligible=True,
                     observation_available=st.observation_available,
+                    wait_basis=w_basis,
                 )
                 statuses[lane_id] = status
-                enriched_lanes[lane_id] = replace(st, aging_score=0.0, starvation_triggered=False)
+                enriched_lanes[lane_id] = replace(
+                    st,
+                    aging_score=0.0,
+                    starvation_triggered=False,
+                    oldest_queued_wait_sec=wait_val,
+                )
                 continue
 
-            wait_sec, wait_note = self._extract_oldest_queued_wait(st, ts)
+            wait_sec, wait_note, wait_basis = self._extract_oldest_queued_wait(st, ts)
 
             if wait_sec is None:
-                # Unavailable observation or missing arrival/tracking telemetry: never fabricate!
                 if mem.active_episode:
                     was_occluded = mem.occluded
                     mem.occluded = True
@@ -537,6 +698,7 @@ class StarvationMonitor:
                         queued_pcu=st.queued_pcu if st.observation_available else 0.0,
                         scheduling_eligible=True,
                         observation_available=st.observation_available,
+                        wait_basis=wait_basis,
                     )
                     if not was_occluded:
                         self._emit_event(StarvationEventType.STARVATION_OCCLUDED, status, new_events)
@@ -561,12 +723,17 @@ class StarvationMonitor:
                         queued_pcu=st.queued_pcu if st.observation_available else 0.0,
                         scheduling_eligible=True,
                         observation_available=st.observation_available,
+                        wait_basis=wait_basis,
                     )
                 statuses[lane_id] = status
-                enriched_lanes[lane_id] = replace(st, aging_score=0.0, starvation_triggered=False)
+                enriched_lanes[lane_id] = replace(
+                    st,
+                    aging_score=0.0,
+                    starvation_triggered=False,
+                    oldest_queued_wait_sec=None,
+                )
                 continue
 
-            # Verified observation with queue_count == 0 OR valid wait_sec >= 0.0
             has_queue = st.queued_count > 0
             aging = compute_aging_score(wait_sec, self._cfg.max_wait_sec, self._cfg.aging_exponent) if has_queue else 0.0
             threshold_reached = has_queue and (wait_sec + 1e-9 >= self._cfg.max_wait_sec)
@@ -606,6 +773,7 @@ class StarvationMonitor:
                     queued_pcu=st.queued_pcu,
                     scheduling_eligible=True,
                     observation_available=True,
+                    wait_basis=wait_basis,
                 )
 
                 if not was_active:
@@ -622,12 +790,11 @@ class StarvationMonitor:
                 statuses[lane_id] = status
                 enriched_lanes[lane_id] = replace(
                     st,
-                    queued_wait_time_sec=wait_sec,
+                    oldest_queued_wait_sec=wait_sec,
                     aging_score=aging,
                     starvation_triggered=True,
                 )
             else:
-                # Below threshold OR empty queue
                 if mem.active_episode:
                     prev_trigger = mem.trigger_timestamp_sec
                     res_status = (
@@ -664,6 +831,7 @@ class StarvationMonitor:
                         queued_pcu=st.queued_pcu,
                         scheduling_eligible=True,
                         observation_available=True,
+                        wait_basis=wait_basis,
                     )
                     self._emit_event(StarvationEventType.STARVATION_RESOLVED, status, new_events)
                 else:
@@ -688,21 +856,84 @@ class StarvationMonitor:
                         queued_pcu=st.queued_pcu,
                         scheduling_eligible=True,
                         observation_available=True,
+                        wait_basis=wait_basis,
                     )
 
                 statuses[lane_id] = status
                 enriched_lanes[lane_id] = replace(
                     st,
-                    queued_wait_time_sec=wait_sec if has_queue else 0.0,
+                    oldest_queued_wait_sec=wait_sec if has_queue else 0.0,
                     aging_score=aging,
                     starvation_triggered=False,
                 )
+
+        # Handle previously monitored eligible lanes omitted from this snapshot (never silently drop!)
+        for missing_lane_id in sorted(set(self._episodes.keys()) - set(snapshot.lane_states.keys())):
+            mem = self._episodes[missing_lane_id]
+            if not mem.last_eligible:
+                continue
+            m_phase_id = approach_to_phase.get(mem.approach, mem.phase_id)
+            m_blocked = m_phase_id is not None and m_phase_id in blocked_set
+            if mem.active_episode:
+                was_occluded = mem.occluded
+                mem.occluded = True
+                status = LaneStarvationStatus(
+                    intersection_id=self._intersection_id,
+                    lane_id=missing_lane_id,
+                    approach=mem.approach,
+                    phase_id=m_phase_id,
+                    timestamp_sec=ts,
+                    oldest_queued_wait_sec=None,
+                    aging_score=0.0,
+                    starvation_triggered=False,
+                    trigger_timestamp_sec=mem.trigger_timestamp_sec,
+                    source_type=mem.last_source_type,
+                    metric_precision=mem.last_metric_precision,
+                    blocked=m_blocked,
+                    resolution_status=StarvationResolutionStatus.UNKNOWN_OCCLUDED,
+                    resolution_reason="lane_missing_from_snapshot_preserving_starvation_episode",
+                    queued_count=0,
+                    queued_pcu=0.0,
+                    scheduling_eligible=True,
+                    observation_available=False,
+                    wait_basis="unavailable",
+                )
+                if not was_occluded:
+                    self._emit_event(StarvationEventType.STARVATION_OCCLUDED, status, new_events)
+                mem.last_blocked = m_blocked
+            else:
+                status = LaneStarvationStatus(
+                    intersection_id=self._intersection_id,
+                    lane_id=missing_lane_id,
+                    approach=mem.approach,
+                    phase_id=m_phase_id,
+                    timestamp_sec=ts,
+                    oldest_queued_wait_sec=None,
+                    aging_score=0.0,
+                    starvation_triggered=False,
+                    trigger_timestamp_sec=None,
+                    source_type=mem.last_source_type,
+                    metric_precision=mem.last_metric_precision,
+                    blocked=m_blocked,
+                    resolution_status=StarvationResolutionStatus.UNKNOWN_UNAVAILABLE,
+                    resolution_reason="lane_missing_from_snapshot",
+                    queued_count=0,
+                    queued_pcu=0.0,
+                    scheduling_eligible=True,
+                    observation_available=False,
+                    wait_basis="unavailable",
+                )
+            statuses[missing_lane_id] = status
 
         self._latest_statuses = statuses
         all_ranks = self._build_phase_rankings(statuses, active_phases, include_blocked=True)
         unblocked_ranks = [r for r in all_ranks if not r.blocked]
 
-        enriched_snapshot = replace(snapshot, lane_states=enriched_lanes)
+        enriched_snapshot = replace(
+            snapshot,
+            lane_states=enriched_lanes,
+            blocked_phases=effective_blocked,
+        )
 
         return StarvationSnapshotResult(
             intersection_id=self._intersection_id,
@@ -713,6 +944,7 @@ class StarvationMonitor:
             all_starved_phases_including_blocked=all_ranks,
             new_events=new_events,
             enriched_snapshot=enriched_snapshot,
+            effective_blocked_phases=effective_blocked,
         )
 
     def _build_phase_rankings(
@@ -725,7 +957,7 @@ class StarvationMonitor:
         if not phases:
             return []
         ranks: List[StarvedPhaseRank] = []
-        for idx, phase in enumerate(phases):
+        for phase in phases:
             starved_lanes = [
                 statuses[lid]
                 for lid in sorted(statuses.keys())
@@ -744,7 +976,6 @@ class StarvationMonitor:
             total_q_pcu = sum(s.queued_pcu for s in starved_lanes)
             earliest_triggers = [s.trigger_timestamp_sec for s in starved_lanes if s.trigger_timestamp_sec is not None]
             trig_ts = min(earliest_triggers) if earliest_triggers else None
-            # Conservative precision tag if any contributing lane is estimated
             precision = (
                 MetricPrecision.ESTIMATED
                 if any(s.metric_precision == MetricPrecision.ESTIMATED for s in starved_lanes)
@@ -765,8 +996,6 @@ class StarvationMonitor:
                 )
             )
 
-        # Deterministic ranking: longest verified/estimated wait desc, max aging desc,
-        # total queued PCU desc, earliest trigger timestamp asc, then phase_id asc
         ranks.sort(
             key=lambda r: (
                 -r.max_oldest_queued_wait_sec,

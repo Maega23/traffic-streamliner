@@ -653,6 +653,7 @@ class LaneAnalyzer:
             lane = self._roi.lanes[lane_id]
             waits = queued_waits.get(lane_id, [])
             avg_est_wait = (sum(waits) / len(waits)) if waits else 0.0
+            max_est_wait = max(waits) if waits else None
             observations[lane_id] = LaneObservation(
                 lane_id=lane_id,
                 approach=lane.approach,
@@ -667,6 +668,7 @@ class LaneAnalyzer:
                 queued_counts_by_type=dict(queued_by_type[lane_id]),
                 oldest_queued_arrival_sec=oldest_queued_ts[lane_id],
                 estimated_wait_sec=avg_est_wait,
+                estimated_max_queued_wait_sec=max_est_wait,
                 capacity_pcu=lane.capacity_pcu,
                 lane_role=lane.lane_role,
                 scheduling_eligible=lane.scheduling_eligible,

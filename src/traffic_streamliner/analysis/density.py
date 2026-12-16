@@ -181,6 +181,12 @@ class DensityAnalyzer:
                 measured_max_queued_wait_sec=obs.measured_max_queued_wait_sec,
                 measured_avg_travel_time_sec=obs.measured_avg_travel_time_sec,
                 measured_max_travel_time_sec=obs.measured_max_travel_time_sec,
+                estimated_max_queued_wait_sec=obs.estimated_max_queued_wait_sec if obs.observation_available else None,
+                oldest_queued_wait_sec=(
+                    obs.measured_max_queued_wait_sec
+                    if (obs.observation_available and obs.measured_max_queued_wait_sec is not None)
+                    else (obs.estimated_max_queued_wait_sec if obs.observation_available else None)
+                ),
                 lane_role=obs.lane_role,
                 scheduling_eligible=eligible,
                 observation_available=obs.observation_available,

@@ -7,6 +7,7 @@ from traffic_streamliner.control.signal_controller import (
     ControllerState,
     ExecutedDecision,
     GreenCommitmentPolicy,
+    IncrementalTransitionBatch,
     RecommendationAuditRecord,
     SchedulingCadence,
     SignalController,
@@ -15,6 +16,7 @@ from traffic_streamliner.control.signal_controller import (
     validate_conflict_matrix,
 )
 from traffic_streamliner.control.starvation import (
+    IncrementalEventBatch,
     LaneStarvationStatus,
     StarvationError,
     StarvationEvent,
@@ -35,6 +37,8 @@ __all__ = [
     "ControllerState",
     "ExecutedDecision",
     "GreenCommitmentPolicy",
+    "IncrementalEventBatch",
+    "IncrementalTransitionBatch",
     "LaneStarvationStatus",
     "RecommendationAuditRecord",
     "SchedulingCadence",

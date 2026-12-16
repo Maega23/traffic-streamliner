@@ -453,3 +453,101 @@ def test_validation_reset_reproducibility_and_signal_controller_clearance_integr
     ev_tail, cursor = mon.get_events_since(0)
     assert cursor == mon.total_event_count
     assert len(ev_tail) == mon.total_event_count
+
+
+def test_phase7_corrections_video_wait_missing_lanes_validation_saturated_hybrid_and_truncation() -> None:
+    cfg = load_config()
+    phases = cfg.signal_control.build_phases()
+    mon = StarvationMonitor.from_config("I1", cfg.starvation, phases=phases, max_event_history=2)
+
+    # 1) Video-derived wait prefers verified_stationary_duration (excluding unobserved occlusion gap)
+    # over elapsed_since_estimated_arrival, preserving explicit wait_basis metadata.
+    v_lane_stat = _lane(
+        "W",
+        "W",
+        source_type=SourceType.VIDEO,
+        metric_precision=MetricPrecision.ESTIMATED,
+        occ=1,
+        queued=1,
+        wait_sec=90.5,
+        oldest_arrival=0.0,  # elapsed=100.0 includes 9.5s unobserved gap!
+    )
+    v_lane_stat.estimated_max_queued_wait_sec = 90.5
+    v_lane_elapsed = _lane(
+        "E",
+        "E",
+        source_type=SourceType.VIDEO,
+        metric_precision=MetricPrecision.ESTIMATED,
+        occ=1,
+        queued=1,
+        wait_sec=0.0,
+        oldest_arrival=10.0,
+    )
+    res_vid = mon.evaluate_snapshot(
+        _snap({"W": v_lane_stat, "E": v_lane_elapsed}, t=100.0, source_type=SourceType.VIDEO, precision=MetricPrecision.ESTIMATED),
+        blocked_phases={"PHASE_E"},
+    )
+    assert res_vid.lane_statuses["W"].oldest_queued_wait_sec == pytest.approx(90.5)
+    assert res_vid.lane_statuses["W"].wait_basis == "verified_stationary_duration"
+    assert res_vid.lane_statuses["E"].oldest_queued_wait_sec == pytest.approx(90.0)
+    assert res_vid.lane_statuses["E"].wait_basis == "elapsed_since_estimated_arrival"
+    # 5) Effective blocked phases propagated onto enriched_snapshot
+    assert res_vid.enriched_snapshot.blocked_phases == ("PHASE_E",)
+
+    # 2) Previously monitored starved lane omitted from subsequent snapshot -> UNKNOWN_OCCLUDED (not dropped!)
+    res_missing = mon.evaluate_snapshot(
+        _snap({"E": v_lane_elapsed}, t=105.0, source_type=SourceType.VIDEO, precision=MetricPrecision.ESTIMATED)
+    )
+    assert "W" in res_missing.lane_statuses
+    assert res_missing.lane_statuses["W"].resolution_status == StarvationResolutionStatus.UNKNOWN_OCCLUDED
+    assert res_missing.lane_statuses["W"].trigger_timestamp_sec == pytest.approx(100.0)
+    assert "W" in res_missing.get_summary().occluded_starved_lanes if hasattr(res_missing, "get_summary") else "W" in mon.get_summary().occluded_starved_lanes
+
+    # 3) & 4) Validate intersection_id mismatch, invalid blocked_phases, unmapped approach, duplicate phase_id
+    with pytest.raises(StarvationInputError, match="intersection_id"):
+        mon.evaluate_snapshot(IntersectionSnapshot(
+            intersection_id="OTHER_I2",
+            timestamp_sec=110.0,
+            source_type=SourceType.SIMULATION,
+            metric_precision=MetricPrecision.MEASURED,
+            algorithm=SchedulingAlgorithm.HYBRID,
+            phase_plan=PhasePlanType.FOUR_APPROACH,
+            active_phase_id="PHASE_N",
+            signal_state=SignalLight.GREEN,
+            remaining_sec=5.0,
+            assigned_green_sec=20.0,
+            lane_states={},
+            approach_lights={a: SignalLight.RED for a in ("N", "S", "E", "W")},
+            total_discharged=0,
+            throughput_vpm=0.0,
+            avg_queued_wait_sec=0.0,
+            max_queued_wait_sec=0.0,
+        ))
+    with pytest.raises(StarvationInputError, match="Unknown phase"):
+        mon.evaluate_snapshot(_snap({"E": v_lane_elapsed}, t=110.0), blocked_phases={"PHASE_UNKNOWN"})
+    bad_app = _lane("Z", "X", occ=1, queued=1, pcu=1.0, q_pcu=1.0)
+    with pytest.raises(StarvationInputError, match="invalid approach"):
+        mon.evaluate_snapshot(_snap({"Z": bad_app}, t=110.0))
+
+    # 6) Saturated aging scores (both 1.0): 180s strictly outranks 95s in StarvationMonitor AND Hybrid
+    mon_sat = StarvationMonitor.from_config("I1", cfg.starvation, phases=phases)
+    hyb = create_scheduler(SchedulingAlgorithm.HYBRID, cfg)
+    snap_sat = _snap(
+        {
+            "N": _lane("N", "N", occ=4, queued=4, pcu=4.0, q_pcu=4.0, wait_sec=80.0, measured_max_wait=95.0),
+            "W": _lane("W", "W", occ=1, queued=1, pcu=1.0, q_pcu=1.0, wait_sec=20.0, measured_max_wait=180.0),
+        },
+        t=200.0,
+    )
+    res_sat = mon_sat.evaluate_snapshot(snap_sat)
+    assert res_sat.starved_phase_ranking[0].phase_id == "PHASE_W"
+    assert hyb.select_phase(res_sat.enriched_snapshot, phases, "PHASE_N", 200.0).selected_phase_id == "PHASE_W"
+
+    # 8) History truncation detection & cursor gap reporting on StarvationMonitor
+    # mon had max_event_history=2 and emitted at least 3 events (W trigger, E trigger, W occluded)
+    batch = mon.get_event_batch_since(0)
+    assert batch.truncated is True
+    assert batch.dropped_count >= 1
+    assert batch.earliest_retained_sequence_id is not None and batch.earliest_retained_sequence_id > 1
+    with pytest.raises(StarvationInputError, match="truncated"):
+        mon.get_events_since(0, raise_on_truncation=True)

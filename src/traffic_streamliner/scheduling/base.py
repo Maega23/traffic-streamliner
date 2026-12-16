@@ -64,6 +64,7 @@ class PhaseDemand:
     queued_pcu: float
     max_density_score: float
     max_queued_wait_sec: float
+    max_oldest_queued_wait_sec: float
     max_aging_score: float
     any_starvation_triggered: bool
     oldest_queued_arrival_sec: Optional[float]
@@ -88,6 +89,7 @@ class PhaseDemand:
             "queued_pcu": round(self.queued_pcu, 4),
             "max_density_score": round(self.max_density_score, 4),
             "max_queued_wait_sec": round(self.max_queued_wait_sec, 4),
+            "max_oldest_queued_wait_sec": round(self.max_oldest_queued_wait_sec, 4),
             "max_aging_score": round(self.max_aging_score, 4),
             "starvation_triggered": self.any_starvation_triggered,
             "oldest_queued_arrival_sec": self.oldest_queued_arrival_sec,
@@ -268,6 +270,7 @@ def aggregate_phase_demands(
                     queued_pcu=0.0,
                     max_density_score=0.0,
                     max_queued_wait_sec=0.0,
+                    max_oldest_queued_wait_sec=0.0,
                     max_aging_score=0.0,
                     any_starvation_triggered=False,
                     oldest_queued_arrival_sec=None,
@@ -285,6 +288,19 @@ def aggregate_phase_demands(
         q_pcu = sum(st.queued_pcu for st in available_lanes)
         max_dens = max(st.density_score for st in available_lanes)
         max_wait = max(st.queued_wait_time_sec for st in available_lanes)
+        oldest_wait_candidates: List[float] = []
+        for st in available_lanes:
+            if st.oldest_queued_wait_sec is not None:
+                oldest_wait_candidates.append(st.oldest_queued_wait_sec)
+            elif st.measured_max_queued_wait_sec is not None:
+                oldest_wait_candidates.append(st.measured_max_queued_wait_sec)
+            elif st.estimated_max_queued_wait_sec is not None:
+                oldest_wait_candidates.append(st.estimated_max_queued_wait_sec)
+            elif st.oldest_queued_arrival_sec is not None and st.queued_count > 0:
+                oldest_wait_candidates.append(max(0.0, snapshot.timestamp_sec - st.oldest_queued_arrival_sec))
+            elif st.queued_wait_time_sec > 0.0:
+                oldest_wait_candidates.append(st.queued_wait_time_sec)
+        max_oldest_wait = max(oldest_wait_candidates) if oldest_wait_candidates else max_wait
         max_aging = max(st.aging_score for st in available_lanes)
         starved = any(st.starvation_triggered for st in available_lanes)
         max_ds = max(st.downstream_occupancy for st in available_lanes)
@@ -322,6 +338,7 @@ def aggregate_phase_demands(
                 queued_pcu=q_pcu,
                 max_density_score=max_dens,
                 max_queued_wait_sec=max_wait,
+                max_oldest_queued_wait_sec=max_oldest_wait,
                 max_aging_score=max_aging,
                 any_starvation_triggered=starved,
                 oldest_queued_arrival_sec=oldest_arrival,

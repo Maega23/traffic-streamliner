@@ -78,14 +78,16 @@ class ConflictInvariantError(RuntimeError):
 
 @dataclass(frozen=True)
 class ExecutedDecision:
-    """Distinguishes recommended, committed, and actual executed green durations."""
+    """Distinguishes recommended, initial committed, revised target, and actual executed green durations."""
 
     executed_phase_id: Optional[str]
     executed_green_sec: float
     controller_override: bool
     override_reason: str = ""
     recommended_green_sec: Optional[float] = None
+    initial_committed_green_sec: Optional[float] = None
     committed_green_sec: float = 0.0
+    revised_green_target_sec: Optional[float] = None
     actual_executed_green_sec: Optional[float] = None
     decision_origin: str = "scheduler"
 
@@ -105,9 +107,22 @@ class SignalTransitionEvent:
     controller_override: bool
     sequence_id: int = 0
     recommended_green_sec: Optional[float] = None
+    initial_committed_green_sec: Optional[float] = None
     committed_green_sec: Optional[float] = None
+    revised_green_target_sec: Optional[float] = None
     actual_green_sec: Optional[float] = None
     override_reason: str = ""
+
+
+@dataclass(frozen=True)
+class IncrementalTransitionBatch:
+    """Cursor-aware transition batch with explicit truncation & cursor-gap reporting."""
+
+    events: List[SignalTransitionEvent]
+    next_cursor: int
+    truncated: bool
+    dropped_count: int
+    earliest_retained_sequence_id: Optional[int]
 
 
 @dataclass(frozen=True)
@@ -139,6 +154,8 @@ class ControllerState:
     transition_reason: str
     current_timestamp_sec: float
     committed_green_sec: float = 0.0
+    initial_committed_green_sec: float = 0.0
+    revised_green_target_sec: float = 0.0
     pending_green_sec: Optional[float] = None
     total_transition_count: int = 0
     max_transition_history: Optional[int] = None
@@ -271,6 +288,7 @@ class SignalController:
         self._pending_algorithm: Optional[SchedulingAlgorithm] = None
         self._active_algorithm: Optional[SchedulingAlgorithm] = None
         self._active_recommended_green_sec: Optional[float] = None
+        self._active_initial_committed_green_sec: Optional[float] = None
         self._active_committed_green_sec: Optional[float] = None
         self._state_entry_ts: float = self._start_ts
         self._state_target_duration: float = self._initial_all_red_sec
@@ -325,14 +343,47 @@ class SignalController:
     def total_transition_count(self) -> int:
         return self._transition_seq
 
-    def get_transitions_since(self, last_sequence_id: int = 0) -> Tuple[List[SignalTransitionEvent], int]:
-        """Return retained transitions with `sequence_id > last_sequence_id` and latest cursor."""
+    def get_transition_batch_since(self, last_sequence_id: int = 0) -> IncrementalTransitionBatch:
+        """Return transitions with `sequence_id > last_sequence_id` and explicit truncation/gap info."""
         if isinstance(last_sequence_id, bool) or not isinstance(last_sequence_id, int) or last_sequence_id < 0:
             raise ControllerInputError(
                 f"last_sequence_id must be a non-negative integer, got {last_sequence_id!r}"
             )
-        events = [ev for ev in self._transition_history if ev.sequence_id > last_sequence_id]
-        return events, self._transition_seq
+        retained = list(self._transition_history)
+        earliest_seq = retained[0].sequence_id if retained else None
+        truncated = False
+        dropped_count = 0
+        if self._transition_seq > last_sequence_id:
+            if earliest_seq is None:
+                truncated = True
+                dropped_count = self._transition_seq - last_sequence_id
+            elif last_sequence_id + 1 < earliest_seq:
+                truncated = True
+                dropped_count = earliest_seq - (last_sequence_id + 1)
+
+        events = [ev for ev in retained if ev.sequence_id > last_sequence_id]
+        return IncrementalTransitionBatch(
+            events=events,
+            next_cursor=self._transition_seq,
+            truncated=truncated,
+            dropped_count=dropped_count,
+            earliest_retained_sequence_id=earliest_seq,
+        )
+
+    def get_transitions_since(
+        self,
+        last_sequence_id: int = 0,
+        *,
+        raise_on_truncation: bool = False,
+    ) -> Tuple[List[SignalTransitionEvent], int]:
+        """Return retained transitions with `sequence_id > last_sequence_id` and latest cursor."""
+        batch = self.get_transition_batch_since(last_sequence_id)
+        if raise_on_truncation and batch.truncated:
+            raise ControllerInputError(
+                f"Transition history truncated: cursor={last_sequence_id}, "
+                f"earliest_retained={batch.earliest_retained_sequence_id}, dropped={batch.dropped_count}"
+            )
+        return batch.events, batch.next_cursor
 
     def reset(self, *, start_timestamp_sec: Optional[float] = None) -> ControllerState:
         """Reset FSM state, timers, pending decisions, blocked phases, and history."""
@@ -356,6 +407,7 @@ class SignalController:
         self._pending_algorithm = None
         self._active_algorithm = None
         self._active_recommended_green_sec = None
+        self._active_initial_committed_green_sec = None
         self._active_committed_green_sec = None
         self._state_entry_ts = self._start_ts
         self._state_target_duration = self._initial_all_red_sec
@@ -445,6 +497,11 @@ class SignalController:
         committed_green = (
             self._state_target_duration if self._signal_state == SignalLight.GREEN else 0.0
         )
+        init_committed = (
+            self._active_initial_committed_green_sec
+            if (self._signal_state == SignalLight.GREEN and self._active_initial_committed_green_sec is not None)
+            else 0.0
+        )
         return ControllerState(
             intersection_id=self._intersection_id,
             current_phase_id=self._current_phase_id,
@@ -461,6 +518,8 @@ class SignalController:
             transition_reason=self._transition_reason,
             current_timestamp_sec=self._current_ts,
             committed_green_sec=committed_green,
+            initial_committed_green_sec=init_committed,
+            revised_green_target_sec=committed_green,
             pending_green_sec=self._pending_green_sec,
             total_transition_count=self._transition_seq,
             max_transition_history=self._max_transition_history,
@@ -822,7 +881,9 @@ class SignalController:
             executed_phase_id=target_phase_id,
             executed_green_sec=clamped_green,
             recommended_green_sec=raw_green_sec,
+            initial_committed_green_sec=self._active_initial_committed_green_sec,
             committed_green_sec=clamped_green,
+            revised_green_target_sec=self._state_target_duration,
             controller_override=was_clamped,
             override_reason=clamp_note,
             decision_origin="controller_clamped" if was_clamped else "scheduler",
@@ -842,6 +903,8 @@ class SignalController:
         committed_green: Optional[float],
         actual_green: Optional[float],
         override: bool,
+        initial_committed_green: Optional[float] = None,
+        revised_green_target: Optional[float] = None,
         override_reason: str = "",
     ) -> None:
         self._transition_seq += 1
@@ -857,7 +920,9 @@ class SignalController:
                 original_recommendation=self._latest_recommendation,
                 executed_green_sec=executed_green,
                 recommended_green_sec=recommended_green,
+                initial_committed_green_sec=initial_committed_green,
                 committed_green_sec=committed_green,
+                revised_green_target_sec=revised_green_target,
                 actual_green_sec=actual_green,
                 controller_override=override,
                 override_reason=override_reason,
@@ -868,7 +933,8 @@ class SignalController:
         prev_state = self._signal_state
         prev_phase = self._current_phase_id
         actual_green = self._continuous_green_sec
-        committed_green = self._active_committed_green_sec
+        revised_green = self._active_committed_green_sec
+        init_committed = self._active_initial_committed_green_sec
         recommended_green = self._active_recommended_green_sec
         override = bool(self._executed_decision and self._executed_decision.controller_override)
         override_reason = self._executed_decision.override_reason if self._executed_decision else ""
@@ -876,8 +942,10 @@ class SignalController:
             self._executed_decision = ExecutedDecision(
                 executed_phase_id=self._executed_decision.executed_phase_id,
                 executed_green_sec=self._executed_decision.executed_green_sec,
-                recommended_green_sec=self._executed_decision.recommended_green_sec,
-                committed_green_sec=committed_green or self._executed_decision.committed_green_sec,
+                recommended_green_sec=recommended_green if recommended_green is not None else self._executed_decision.recommended_green_sec,
+                initial_committed_green_sec=init_committed,
+                committed_green_sec=revised_green or self._executed_decision.committed_green_sec,
+                revised_green_target_sec=revised_green,
                 actual_executed_green_sec=actual_green,
                 controller_override=override,
                 override_reason=override_reason,
@@ -896,7 +964,9 @@ class SignalController:
             reason=reason,
             executed_green=None,
             recommended_green=recommended_green,
-            committed_green=committed_green,
+            initial_committed_green=init_committed,
+            committed_green=revised_green,
+            revised_green_target=revised_green,
             actual_green=actual_green,
             override=override,
             override_reason=override_reason,
@@ -911,6 +981,7 @@ class SignalController:
         self._continuous_green_sec = 0.0
         self._active_algorithm = None
         self._active_recommended_green_sec = None
+        self._active_initial_committed_green_sec = None
         self._active_committed_green_sec = None
         self._state_entry_ts = self._current_ts
         self._state_target_duration = self._timings.all_red_sec
@@ -956,6 +1027,7 @@ class SignalController:
         self._pending_algorithm = None
         self._active_algorithm = algorithm
         self._active_recommended_green_sec = recommended_sec
+        self._active_initial_committed_green_sec = bounded_green
         self._active_committed_green_sec = bounded_green
         self._continuous_green_sec = 0.0
         self._state_entry_ts = self._current_ts
@@ -970,7 +1042,9 @@ class SignalController:
             executed_phase_id=phase_id,
             executed_green_sec=bounded_green,
             recommended_green_sec=recommended_sec,
+            initial_committed_green_sec=bounded_green,
             committed_green_sec=bounded_green,
+            revised_green_target_sec=bounded_green,
             actual_executed_green_sec=None,
             controller_override=combined_override,
             override_reason=combined_reason,
@@ -984,7 +1058,9 @@ class SignalController:
             reason=reason,
             executed_green=bounded_green,
             recommended_green=recommended_sec,
+            initial_committed_green=bounded_green,
             committed_green=bounded_green,
+            revised_green_target=bounded_green,
             actual_green=None,
             override=combined_override,
             override_reason=combined_reason,
