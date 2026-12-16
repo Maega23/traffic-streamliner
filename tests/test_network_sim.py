@@ -435,10 +435,62 @@ class TestMultiIntersectionSimulator(unittest.TestCase):
             self.assertEqual(other.controller_override_count, ref.controller_override_count)
             self.assertEqual(other.starvation_event_count, ref.starvation_event_count)
             self.assertEqual(other.green_wave_recommendation_count, ref.green_wave_recommendation_count)
+            self.assertEqual(other.ordinary_green_link_admissions, ref.ordinary_green_link_admissions)
             self.assertEqual(other.realized_green_wave_admissions, ref.realized_green_wave_admissions)
             self.assertAlmostEqual(other.stop_bar_spillback_movement_seconds, ref.stop_bar_spillback_movement_seconds, places=5)
             self.assertAlmostEqual(other.total_link_end_wait_vehicle_seconds, ref.total_link_end_wait_vehicle_seconds, places=5)
             self.assertAlmostEqual(other.blocked_demand_vehicle_seconds, ref.blocked_demand_vehicle_seconds, places=5)
+
+    def test_green_wave_attribution_excludes_ordinary_green_admissions(self) -> None:
+        trace = generate_network_arrival_trace(
+            self.cfg,
+            self.topology,
+            duration_sec=140.0,
+            scenario=NetworkScenario.SPILLBACK,
+            seed=42,
+        )
+        # Baseline Priority & Spillback-Only Hybrid must NEVER claim realized green-wave admissions
+        prio = MultiIntersectionSimulator(
+            self.cfg,
+            topology=self.topology,
+            algorithm=SchedulingAlgorithm.PRIORITY,
+            duration_sec=140.0,
+            arrival_trace=trace,
+            coordination_enabled=False,
+        ).run().metrics
+        sp_only = MultiIntersectionSimulator(
+            self.cfg,
+            topology=self.topology,
+            algorithm=SchedulingAlgorithm.HYBRID,
+            duration_sec=140.0,
+            arrival_trace=trace,
+            coordination_enabled=True,
+            spillback_aware=True,
+            green_wave_enabled=False,
+        ).run().metrics
+        full_coord = MultiIntersectionSimulator(
+            self.cfg,
+            topology=self.topology,
+            algorithm=SchedulingAlgorithm.HYBRID,
+            duration_sec=140.0,
+            arrival_trace=trace,
+            coordination_enabled=True,
+            spillback_aware=True,
+            green_wave_enabled=True,
+        ).run().metrics
+
+        self.assertEqual(prio.green_wave_recommendation_count, 0)
+        self.assertEqual(prio.realized_green_wave_admissions, 0)
+        self.assertEqual(prio.realized_green_wave_immediate_service_count, 0)
+        self.assertGreater(prio.ordinary_green_link_admissions, 0)
+
+        self.assertEqual(sp_only.green_wave_recommendation_count, 0)
+        self.assertEqual(sp_only.realized_green_wave_admissions, 0)
+        self.assertGreater(sp_only.ordinary_green_link_admissions, 0)
+
+        self.assertGreater(full_coord.green_wave_recommendation_count, 0)
+        self.assertLessEqual(full_coord.realized_green_wave_admissions, full_coord.ordinary_green_link_admissions)
+        self.assertLessEqual(full_coord.realized_green_wave_immediate_service_count, full_coord.realized_green_wave_admissions)
 
 
 if __name__ == "__main__":

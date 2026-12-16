@@ -81,11 +81,20 @@ class TestSimulationSessionManager(unittest.TestCase):
 
             paused = mgr_slow.pause_run(rid)
             self.assertIn(paused["status"], {"PAUSED", "COMPLETED"})
+            orig_started = paused["started_at_utc"]
             if paused["status"] == "PAUSED":
                 mgr_slow.resume_run(rid)
             final = mgr_slow.wait_for_run(rid)
             self.assertEqual(final["status"], "COMPLETED")
             self.assertEqual(final["current_sim_time_sec"], 30.0)
+            self.assertEqual(final["started_at_utc"], orig_started)
+
+            # Terminal session cleaned up from active memory while snapshot & metrics stay accessible
+            self.assertEqual(mgr_slow.active_session_count(), 0)
+            self.assertNotIn(rid, mgr_slow._sessions)
+            snap_after = mgr_slow.get_snapshot(rid)
+            self.assertIn("I1", snap_after["intersections"])
+            self.assertTrue(mgr_slow.get_metrics(rid)["conservation_verified"])
 
             # Reset creates a fresh run while keeping the completed run intact in SQLite
             reset_res = mgr_slow.reset_run(rid)
@@ -220,8 +229,127 @@ class TestSimulationSessionManager(unittest.TestCase):
         sess.simulator._current_ts = 0.0
         sess.simulator.run(duration_sec=50.0)
         with sess.step_lock:
-            self.mgr._flush_session_telemetry(sess, force_obs=True, include_vehicles=False)
+            self.mgr._flush_session_telemetry(
+                sess,
+                force_obs=True,
+                include_vehicles=True,
+                target_status=RunLifecycleStatus.COMPLETED,
+            )
         self.assertGreater(sess.cursor_gaps_detected, 0)
+        persisted = self.repo.get_run(rid)
+        self.assertFalse(persisted["telemetry_complete"])
+        self.assertFalse(persisted["metrics"]["telemetry_complete"])
+        self.assertGreater(persisted["cursor_gaps_detected"], 0)
+
+    def test_atomic_event_persistence_rollback_and_retry_without_cursor_loss(self) -> None:
+        from traffic_streamliner.storage.database import DatabaseError
+
+        created = self.mgr.create_run(self._params(duration_sec=60.0))
+        rid = created["run_id"]
+        sess = self.mgr._sessions[rid]
+        # Advance 10s so pending transitions and observations exist cleanly
+        self.mgr.step_run(rid, steps=4, dt_sec=0.5)
+        pre_cursor = sess.transition_cursors["I1"]
+        pre_obs_ts = sess.next_obs_persist_ts
+        pre_trans_cnt = self.repo.query_signal_transitions(rid)["total"]
+
+        # Step manually on simulator so new events wait in memory, then inject DB failure
+        with sess.step_lock:
+            sess.simulator.step(5.0)
+            orig_persist = self.repo.persist_telemetry_atomically
+
+            def _fail_write(*args, **kwargs):
+                raise DatabaseError("simulated disk I/O error")
+
+            self.repo.persist_telemetry_atomically = _fail_write
+            try:
+                with self.assertRaises(DatabaseError):
+                    self.mgr._flush_session_telemetry(sess, force_obs=True, include_vehicles=False)
+                # Cursors MUST NOT have advanced on rollback!
+                self.assertEqual(sess.transition_cursors["I1"], pre_cursor)
+                self.assertEqual(sess.next_obs_persist_ts, pre_obs_ts)
+                self.assertEqual(self.repo.query_signal_transitions(rid)["total"], pre_trans_cnt)
+            finally:
+                self.repo.persist_telemetry_atomically = orig_persist
+
+            # Retry cleanly after recovery -> zero events lost or duplicated!
+            self.mgr._flush_session_telemetry(sess, force_obs=True, include_vehicles=False)
+            self.assertGreaterEqual(sess.transition_cursors["I1"], pre_cursor)
+            self.assertEqual(
+                self.repo.query_signal_transitions(rid)["total"],
+                sess.simulator._controller.total_transition_count,
+            )
+
+    def test_long_run_lossless_drain_exceeding_buffer_limit(self) -> None:
+        tiny_buf_mgr = SimulationSessionManager(
+            self.cfg,
+            self.repo,
+            default_topology=self.topo,
+            max_event_buffer_size=5,
+        )
+        try:
+            rid = tiny_buf_mgr.create_run(
+                self._params(duration_sec=140.0, observation_interval_sec=10.0)
+            )["run_id"]
+            tiny_buf_mgr.start_run(rid)
+            done = tiny_buf_mgr.wait_for_run(rid)
+            self.assertEqual(done["status"], "COMPLETED")
+            # Despite max_event_buffer_size=5 & sparse 10s observation_interval, proactive draining kept ALL events!
+            total_trans_db = self.repo.query_signal_transitions(rid, limit=500)["total"]
+            expected_trans = done["metrics"]["summary"]["signal_transition_count"]
+            self.assertGreater(expected_trans, 5)
+            self.assertEqual(total_trans_db, expected_trans)
+            self.assertTrue(done["telemetry_complete"])
+            self.assertEqual(done["cursor_gaps_detected"], 0)
+        finally:
+            tiny_buf_mgr.shutdown()
+
+    def test_async_comparison_failure_and_restart_stale_cleanup(self) -> None:
+        from traffic_streamliner.core.models import SchedulingAlgorithm
+        from traffic_streamliner.simulation.intersection_sim import SingleIntersectionSimulator
+
+        # Stale RUNNING comparison marked FAILED on restart
+        self.repo.create_comparison(
+            comparison_id="comp_stale_crash",
+            comparison_type="identical_trace_schedulers",
+            run_type="single_intersection",
+            scenario="empty",
+            seed=1,
+            duration_sec=20.0,
+            phase_plan="4_approach",
+            arrival_trace_hash="abc",
+            config={},
+            total_members=2,
+            status="RUNNING",
+        )
+        restarted = SimulationSessionManager(self.cfg, self.repo, default_topology=self.topo)
+        try:
+            st = self.repo.get_comparison("comp_stale_crash")
+            self.assertEqual(st["status"], "FAILED")
+            self.assertIn("interrupted_by_process_restart", st["error_message"])
+        finally:
+            restarted.shutdown()
+
+        # Worker error inside a comparison marks comparison FAILED explicitly
+        comp_req = {
+            "base": self._params(duration_sec=20.0),
+            "algorithms": [SchedulingAlgorithm.FIXED_TIME, SchedulingAlgorithm.HYBRID],
+            "include_coordination_ablation": False,
+        }
+        orig_step = SingleIntersectionSimulator.step
+
+        def _fail_step(sim_self, *args, **kwargs):
+            raise RuntimeError("fault in comparison member")
+
+        SingleIntersectionSimulator.step = _fail_step
+        try:
+            comp = self.mgr.create_comparison_async(comp_req)
+            final = self.mgr.wait_for_comparison(comp["comparison_id"])
+            self.assertEqual(final["status"], "FAILED")
+            self.assertEqual(final["failed_members"], 1)
+            self.assertIn("RuntimeError: fault in comparison member", final["error_message"])
+        finally:
+            SingleIntersectionSimulator.step = orig_step
 
 
 if __name__ == "__main__":

@@ -43,6 +43,8 @@ CREATE TABLE IF NOT EXISTS simulation_runs (
     app_version TEXT NOT NULL,
     schema_version INTEGER NOT NULL CHECK (schema_version >= 1),
     current_sim_time_sec REAL NOT NULL DEFAULT 0.0 CHECK (current_sim_time_sec >= 0.0),
+    cursor_gaps_detected INTEGER NOT NULL DEFAULT 0 CHECK (cursor_gaps_detected >= 0),
+    telemetry_complete INTEGER NOT NULL DEFAULT 1 CHECK (telemetry_complete IN (0, 1)),
     created_at_utc TEXT NOT NULL,
     started_at_utc TEXT,
     completed_at_utc TEXT,
@@ -253,7 +255,10 @@ CREATE TABLE IF NOT EXISTS run_metrics (
     summary_json TEXT NOT NULL,
     per_intersection_json TEXT NOT NULL,
     per_link_json TEXT NOT NULL,
+    last_snapshot_json TEXT,
     conservation_verified INTEGER NOT NULL CHECK (conservation_verified IN (0, 1)),
+    cursor_gaps_detected INTEGER NOT NULL DEFAULT 0 CHECK (cursor_gaps_detected >= 0),
+    telemetry_complete INTEGER NOT NULL DEFAULT 1 CHECK (telemetry_complete IN (0, 1)),
     total_arrivals INTEGER NOT NULL DEFAULT 0 CHECK (total_arrivals >= 0),
     total_departures INTEGER NOT NULL DEFAULT 0 CHECK (total_departures >= 0),
     total_internal_transfers INTEGER NOT NULL DEFAULT 0 CHECK (total_internal_transfers >= 0),
@@ -265,6 +270,7 @@ CREATE TABLE IF NOT EXISTS run_metrics (
     peak_link_occupancy_ratio REAL,
     stop_bar_spillback_movement_seconds REAL NOT NULL DEFAULT 0.0 CHECK (stop_bar_spillback_movement_seconds >= 0.0),
     green_wave_recommendation_count INTEGER NOT NULL DEFAULT 0 CHECK (green_wave_recommendation_count >= 0),
+    ordinary_green_link_admissions INTEGER NOT NULL DEFAULT 0 CHECK (ordinary_green_link_admissions >= 0),
     realized_green_wave_admissions INTEGER NOT NULL DEFAULT 0 CHECK (realized_green_wave_admissions >= 0),
     starvation_event_count INTEGER NOT NULL DEFAULT 0 CHECK (starvation_event_count >= 0),
     controller_override_count INTEGER NOT NULL DEFAULT 0 CHECK (controller_override_count >= 0),
@@ -282,8 +288,16 @@ CREATE TABLE IF NOT EXISTS comparison_runs (
     phase_plan TEXT NOT NULL,
     arrival_trace_hash TEXT NOT NULL,
     config_json TEXT NOT NULL,
-    status TEXT NOT NULL CHECK (status IN ('CREATED', 'RUNNING', 'COMPLETED', 'FAILED', 'PARTIAL')),
-    created_at_utc TEXT NOT NULL
+    status TEXT NOT NULL CHECK (status IN ('CREATED', 'RUNNING', 'COMPLETED', 'STOPPED', 'FAILED')),
+    total_members INTEGER NOT NULL DEFAULT 0 CHECK (total_members >= 0),
+    completed_members INTEGER NOT NULL DEFAULT 0 CHECK (completed_members >= 0),
+    failed_members INTEGER NOT NULL DEFAULT 0 CHECK (failed_members >= 0),
+    progress_pct REAL NOT NULL DEFAULT 0.0 CHECK (progress_pct >= 0.0 AND progress_pct <= 100.0),
+    created_at_utc TEXT NOT NULL,
+    started_at_utc TEXT,
+    completed_at_utc TEXT,
+    updated_at_utc TEXT NOT NULL,
+    error_message TEXT
 );
 
 CREATE TABLE IF NOT EXISTS comparison_members (

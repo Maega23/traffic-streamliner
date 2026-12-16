@@ -42,13 +42,16 @@ All validation (`400`), missing-resource (`404`), lifecycle-conflict (`409`), si
 | `GET` | `/api/v1/runs/{run_id}/vehicles` | Paginated `vehicle_records` + optional `?include_transfers=true` | `200`, `400`, `404` |
 | `GET` | `/api/v1/runs/{run_id}/export` | Download JSON/CSV (`format=json\|csv`, `dataset=summary\|observations\|vehicles\|transitions\|starvation\|coordination\|links`) | `200`, `400`, `404` |
 | `DELETE` | `/api/v1/runs/{run_id}` | Cascade-delete non-running historical run from SQLite | `200`, `404`, `409` |
-| `POST` | `/api/v1/comparisons` | Execute identical-trace multi-algorithm (+ optional ablation) comparison | `201`, `400`, `413` |
-| `GET` | `/api/v1/comparisons/{comparison_id}` | Retrieve comparison metadata, trace hash, and joined member metrics | `200`, `404` |
+| `POST` | `/api/v1/comparisons` | Enqueue asynchronous identical-trace comparison + ablation job | `202`, `400`, `409`, `413` |
+| `GET` | `/api/v1/comparisons` | Paginated historical/active comparison jobs | `200`, `400` |
+| `GET` | `/api/v1/comparisons/{comparison_id}` | Retrieve comparison progress (`completed_members`/`total_members`/`progress_pct`) & member metrics | `200`, `404` |
+| `POST` | `/api/v1/comparisons/{comparison_id}/stop` | Stop an active comparison safely (`RUNNING -> STOPPED`) | `200`, `404`, `409` |
 | `POST` | `/api/v1/video-runs` | Create `video_analysis` provenance session (`source_type=video`, `metric_precision=estimated`) | `201`, `400` |
 | `POST` | `/api/v1/video-runs/{run_id}/observations` | Persist verified CV lane observations without mixing with simulation telemetry | `201`, `400`, `404`, `409` |
 
 ## 3. Lifecycle Transitions & Restart Behavior
 - **Valid States:** `CREATED`, `RUNNING`, `PAUSED`, `COMPLETED`, `STOPPED`, `FAILED`.
 - **Resets:** `POST /runs/{run_id}/reset` refuses active `RUNNING` runs (`409 Conflict`), preserves completed/stopped runs intact in SQLite, and creates a new `run_id` sharing the same parameters and trace.
-- **Process Restarts:** Completed historical runs remain readable from SQLite after restart; interrupted background workers do not auto-resume across restarts and are marked `FAILED` (`interrupted_by_process_restart`) on backend startup.
-- **Telemetry Cadence:** `observation_interval_sec` controls SQLite observation sampling frequency without altering simulation ticks, adaptive scheduling checkpoints, or lossless incremental event flushing.
+- **Process Restarts:** Completed historical runs and comparisons remain readable from SQLite after restart; interrupted background simulation and comparison workers do not auto-resume across restarts and are marked `FAILED` (`interrupted_by_process_restart`) on backend startup.
+- **Session Cleanup:** Terminal runs (`COMPLETED`, `STOPPED`, `FAILED`) release simulator memory while keeping final `last_snapshot`, metrics, and event histories accessible via `/snapshot`, `/metrics`, and `/export`.
+- **Telemetry Cadence & Completeness:** `observation_interval_sec` controls SQLite observation sampling frequency without altering simulation ticks or adaptive scheduling checkpoints. Critical events flush atomically with commit-only cursor advancement, surfacing `telemetry_complete` and `cursor_gaps_detected` explicitly if any history truncation occurs.

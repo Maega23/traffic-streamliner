@@ -449,6 +449,8 @@ def export_run(run_id: str) -> Response:
             "export_format": "json",
             "source_type": run_row["source_type"],
             "metric_precision": run_row["metric_precision"],
+            "telemetry_complete": run_row.get("telemetry_complete", True),
+            "cursor_gaps_detected": run_row.get("cursor_gaps_detected", 0),
             "units": {
                 "simulation_time": "sec",
                 "wait_time": "sec",
@@ -512,10 +514,18 @@ def create_comparison() -> Response:
     mgr = _manager()
     payload = _parse_json_body()
     parsed = validate_comparison_payload(payload, _cfg(), mgr.default_topology, mgr.limits)
-    comp = mgr.create_and_run_comparison(parsed)
+    comp = mgr.create_comparison_async(parsed)
     resp = jsonify(comp)
-    resp.status_code = 201
+    resp.status_code = 202
     return resp
+
+
+@api_v1.route("/comparisons", methods=["GET"])
+def list_comparisons() -> Response:
+    mgr = _manager()
+    limit, offset, _, _ = validate_pagination_and_filters(dict(request.args), mgr.limits)
+    status = request.args.get("status")
+    return jsonify(_repo().list_comparisons(status=status, limit=limit, offset=offset))
 
 
 @api_v1.route("/comparisons/<comparison_id>", methods=["GET"])
@@ -525,6 +535,12 @@ def get_comparison(comparison_id: str) -> Response:
     if comp is None:
         raise ApiNotFoundError(f"Comparison '{cid}' not found")
     return jsonify(comp)
+
+
+@api_v1.route("/comparisons/<comparison_id>/stop", methods=["POST"])
+def stop_comparison(comparison_id: str) -> Response:
+    cid = validate_identifier(comparison_id, "comparison_id")
+    return jsonify(_manager().stop_comparison(cid))
 
 
 # ----------------------------------------------------------------------

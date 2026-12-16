@@ -340,6 +340,7 @@ class NetworkIntersectionMetrics:
     downstream_blocked_movement_seconds: float
     blocked_demand_vehicle_seconds: float
     green_wave_recommendation_count: int
+    ordinary_green_link_admissions: int
     realized_green_wave_admissions: int
     realized_green_wave_immediate_service_count: int
 
@@ -403,6 +404,7 @@ class NetworkSimulationMetrics:
     starvation_occlusion_count: int
     unresolved_starvation_episodes: int
     green_wave_recommendation_count: int
+    ordinary_green_link_admissions: int
     realized_green_wave_admissions: int
     realized_green_wave_immediate_service_count: int
     intersections: Dict[str, NetworkIntersectionMetrics]
@@ -691,8 +693,10 @@ class MultiIntersectionSimulator:
         self._blocked_demand_vehicle_seconds: Dict[str, float] = {iid: 0.0 for iid in self._intersection_ids}
         self._link_end_blocked_link_seconds: float = 0.0
         self._green_wave_rec_count: Dict[str, int] = {iid: 0 for iid in self._intersection_ids}
+        self._ordinary_green_link_admissions: Dict[str, int] = {iid: 0 for iid in self._intersection_ids}
         self._realized_gw_admissions: Dict[str, int] = {iid: 0 for iid in self._intersection_ids}
         self._realized_gw_immediate: Dict[str, int] = {iid: 0 for iid in self._intersection_ids}
+        self._gw_attributed_phase: Dict[str, Optional[str]] = {iid: None for iid in self._intersection_ids}
         self._coordination_blocked_phases: Dict[str, Set[str]] = {iid: set() for iid in self._intersection_ids}
         self._coordination_event_history: Deque[CoordinationEvent] = deque(maxlen=self._max_coordination_event_history)
         self._coordination_seq: int = 0
@@ -1075,7 +1079,8 @@ class MultiIntersectionSimulator:
                 if q.can_admit_in_lane(veh.pcu_weight) and (
                     not src_link.vehicles or src_link.vehicles[0].vehicle_id == veh.vehicle_id
                 ):
-                    dst_light = self._controllers[dst_iid].get_state().approach_lights.get(dst_app)
+                    dst_ctrl_st = self._controllers[dst_iid].get_state()
+                    dst_light = dst_ctrl_st.approach_lights.get(dst_app)
                     was_empty_lane = len(q.in_lane) == 0
                     src_link.remove_vehicle(veh)
                     veh.current_hop_idx += 1
@@ -1091,9 +1096,26 @@ class MultiIntersectionSimulator:
                     q.cumulative_internal_arrivals += 1
                     q.in_lane.append(veh)
                     if dst_light == SignalLight.GREEN:
-                        self._realized_gw_admissions[dst_iid] += 1
-                        if was_empty_lane:
-                            self._realized_gw_immediate[dst_iid] += 1
+                        self._ordinary_green_link_admissions[dst_iid] += 1
+                        if (
+                            dst_ctrl_st.current_phase_id is not None
+                            and dst_ctrl_st.current_phase_id == self._gw_attributed_phase.get(dst_iid)
+                        ):
+                            self._realized_gw_admissions[dst_iid] += 1
+                            if was_empty_lane:
+                                self._realized_gw_immediate[dst_iid] += 1
+                            self._emit_coordination_event(
+                                timestamp_sec=ts,
+                                intersection_id=dst_iid,
+                                event_type="realized_green_wave_admission",
+                                phase_id=dst_ctrl_st.current_phase_id,
+                                approach=dst_app,
+                                link_id=src_link.link_id,
+                                detail=(
+                                    f"vehicle_{veh.vehicle_id}_admitted_on_gw_green"
+                                    f"({'immediate' if was_empty_lane else 'queued_green'})"
+                                ),
+                            )
                     link_changed = True
                 else:
                     veh.status = NetworkVehicleStatus.WAITING_AT_LINK_END
@@ -1495,6 +1517,7 @@ class MultiIntersectionSimulator:
                         )
                         if max_gw > 1e-9:
                             self._green_wave_rec_count[iid] += 1
+                            self._gw_attributed_phase[iid] = rec.selected_phase_id
                             self._emit_coordination_event(
                                 timestamp_sec=next_ts,
                                 intersection_id=iid,
@@ -1503,6 +1526,10 @@ class MultiIntersectionSimulator:
                                 green_wave_bonus=max_gw,
                                 detail=f"hybrid_selected_{rec.selected_phase_id}_gw={max_gw:.4f}",
                             )
+                        elif self._gw_attributed_phase[iid] == ctrl_st.current_phase_id and rec.selected_phase_id != ctrl_st.current_phase_id:
+                            self._gw_attributed_phase[iid] = None
+                    else:
+                        self._gw_attributed_phase[iid] = None
                     self._recommendations[iid].append(
                         RecommendationAuditRecord(
                             timestamp_sec=next_ts,
@@ -1513,6 +1540,11 @@ class MultiIntersectionSimulator:
                     )
                     self._controllers[iid].submit_recommendation(rec, timestamp_sec=next_ts)
                     ctrl_after = self._controllers[iid].settle_boundaries()
+                    if (
+                        ctrl_after.signal_state == SignalLight.GREEN
+                        and ctrl_after.current_phase_id != self._gw_attributed_phase[iid]
+                    ):
+                        self._gw_attributed_phase[iid] = None
                     self._last_snapshots[iid] = replace(
                         snaps[iid],
                         active_phase_id=ctrl_after.current_phase_id or "",
@@ -1600,6 +1632,7 @@ class MultiIntersectionSimulator:
         total_ds_blocked_mv_sec = 0.0
         total_blocked_demand_sec = 0.0
         total_gw_recs = 0
+        total_ord_green = 0
         total_realized_gw = 0
         total_realized_gw_imm = 0
         sum_tw_q = 0.0
@@ -1640,6 +1673,7 @@ class MultiIntersectionSimulator:
             ds_blk_mv_s = self._downstream_blocked_movement_seconds[iid]
             blk_dem_s = self._blocked_demand_vehicle_seconds[iid]
             gw_recs = self._green_wave_rec_count[iid]
+            ord_green = self._ordinary_green_link_admissions[iid]
             real_gw = self._realized_gw_admissions[iid]
             real_gw_imm = self._realized_gw_immediate[iid]
 
@@ -1675,6 +1709,7 @@ class MultiIntersectionSimulator:
                 downstream_blocked_movement_seconds=ds_blk_mv_s,
                 blocked_demand_vehicle_seconds=blk_dem_s,
                 green_wave_recommendation_count=gw_recs,
+                ordinary_green_link_admissions=ord_green,
                 realized_green_wave_admissions=real_gw,
                 realized_green_wave_immediate_service_count=real_gw_imm,
             )
@@ -1698,6 +1733,7 @@ class MultiIntersectionSimulator:
             total_ds_blocked_mv_sec += ds_blk_mv_s
             total_blocked_demand_sec += blk_dem_s
             total_gw_recs += gw_recs
+            total_ord_green += ord_green
             total_realized_gw += real_gw
             total_realized_gw_imm += real_gw_imm
             sum_tw_q += tw_tot
@@ -1779,6 +1815,7 @@ class MultiIntersectionSimulator:
             starvation_occlusion_count=total_starv_occlusions,
             unresolved_starvation_episodes=total_unresolved_starv,
             green_wave_recommendation_count=total_gw_recs,
+            ordinary_green_link_admissions=total_ord_green,
             realized_green_wave_admissions=total_realized_gw,
             realized_green_wave_immediate_service_count=total_realized_gw_imm,
             intersections=intersection_metrics,

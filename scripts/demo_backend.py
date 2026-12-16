@@ -86,6 +86,37 @@ def main() -> int:
             f"ObsAvgWait={metrics1['summary']['observed_all_avg_queued_wait_sec']}s"
         )
 
+        # 4b. Starvation trigger & resolution deterministic backend verification
+        starv_created = client.post(
+            "/api/v1/runs",
+            json={
+                "run_type": "single_intersection",
+                "algorithm": "hybrid",
+                "scenario": "low_density_starvation",
+                "duration_sec": 180.0,
+                "tick_dt_sec": 0.5,
+                "observation_interval_sec": 5.0,
+                "seed": 42,
+                "starvation_enabled": True,
+                "auto_start": True,
+            },
+        ).get_json()
+        rid_starv = starv_created["run_id"]
+        app.extensions["session_manager"].wait_for_run(rid_starv, timeout_sec=60.0)
+        starv_metrics = client.get(f"/api/v1/runs/{rid_starv}/metrics").get_json()["summary"]
+        starv_events = client.get(f"/api/v1/runs/{rid_starv}/starvation-events?limit=200").get_json()
+        print(
+            f"\n=== 3b. Starvation Trigger & Resolution Persistence ({rid_starv}) ===\n"
+            f"EngineEvents={starv_metrics['starvation_event_count']} == DBCount={starv_events['total']} | "
+            f"UnresolvedEpisodes={starv_metrics['unresolved_starvation_episodes']}"
+        )
+        for ev in starv_events["items"][:6]:
+            print(
+                f"  seq={ev['sequence_id']} t={ev['timestamp_sec']:.2f}s "
+                f"{ev['intersection_id']}:{ev['lane_id']} type={ev['event_type']} "
+                f"status={ev['resolution_status']} wait={ev['oldest_queued_wait_sec']}"
+            )
+
         # 9 & 10. Multi-intersection run
         net_created = client.post(
             "/api/v1/runs",
@@ -114,25 +145,40 @@ def main() -> int:
             f"VehicleTransferEvents={veh2['transfers']['total']}"
         )
 
-        # 11. Identical-trace comparison API (5 schedulers + ablation)
-        comp = client.post(
+        # 11. Asynchronous Identical-trace comparison API (HTTP 202 + progress polling + 5 schedulers + ablation)
+        comp_resp = client.post(
             "/api/v1/comparisons",
             json={
                 "run_type": "multi_intersection",
                 "scenario": "spillback",
                 "duration_sec": 60.0,
                 "tick_dt_sec": 0.5,
+                "observation_interval_sec": 2.0,
                 "seed": 42,
                 "algorithms": ["fixed_time", "fcfs", "round_robin", "priority", "hybrid"],
                 "include_coordination_ablation": True,
             },
-        ).get_json()
-        print(f"\n=== 5. Comparison API ({comp['comparison_id']}, trace_hash={comp['arrival_trace_hash'][:12]}...) ===")
+        )
+        assert comp_resp.status_code == 202
+        comp_init = comp_resp.get_json()
+        cid = comp_init["comparison_id"]
+        print(
+            f"\n=== 5. Async Comparison API ({cid}, http={comp_resp.status_code}, "
+            f"initial_status={comp_init['status']}, total_members={comp_init['total_members']}) ==="
+        )
+        comp = app.extensions["session_manager"].wait_for_comparison(cid)
+        print(
+            f"Completed status={comp['status']} | progress={comp['progress_pct']}% "
+            f"({comp['completed_members']}/{comp['total_members']}), trace_hash={comp['arrival_trace_hash'][:12]}..."
+        )
         for m in comp["members"]:
             ms = m["metrics"]
+            obs_tot = client.get(f"/api/v1/runs/{m['run_id']}/observations").get_json()["total"]
+            tr_tot = client.get(f"/api/v1/runs/{m['run_id']}/signals").get_json()["transitions"]["total"]
             print(
                 f"  {m['label']:30s} | exits={ms['final_network_exits']:3d} | "
-                f"xfers={ms['total_internal_transfers']:3d} | "
+                f"xfers={ms['total_internal_transfers']:3d} | obs={obs_tot:3d} | trans={tr_tot:2d} | "
+                f"gw={ms['green_wave_recommendation_count']}/{ms['realized_green_wave_admissions']}/{ms['ordinary_green_link_admissions']} | "
                 f"obs_wait={ms['observed_all_avg_network_wait_sec']:5.2f}s | cons={ms['conservation_verified']}"
             )
 
@@ -158,10 +204,12 @@ def main() -> int:
             rclient = restarted.test_client()
             hist = rclient.get(f"/api/v1/runs/{rid2}").get_json()
             hist_list = rclient.get("/api/v1/runs?limit=20").get_json()
+            hist_starv = rclient.get(f"/api/v1/runs/{rid_starv}/starvation-events?limit=200").get_json()
             print(
                 f"\n=== 8. Post-Restart Historical Retrieval ===\n"
                 f"Total persisted runs={hist_list['total']} | Retrieved {rid2}: "
-                f"status={hist['status']}, sim_time={hist['current_sim_time_sec']}s"
+                f"status={hist['status']}, sim_time={hist['current_sim_time_sec']}s | "
+                f"Retrieved starvation run {rid_starv}: persisted_events={hist_starv['total']}"
             )
         finally:
             restarted.extensions["session_manager"].shutdown()

@@ -153,6 +153,10 @@ class TestBackendApiV1(unittest.TestCase):
         self.assertGreater(veh_res["vehicles"]["total"], 0)
         self.assertGreater(veh_res["transfers"]["total"], 0)
         self.assertEqual(self.client.get(f"/api/v1/runs/{rid2}/coordination-events").status_code, 200)
+        # Snapshot stays in unified intersections+links structure even after terminal simulator cleanup
+        snap2 = self.client.get(f"/api/v1/runs/{rid2}/snapshot").get_json()
+        self.assertIn("I1", snap2["intersections"])
+        self.assertIn("I1:W->I2:W", snap2["links"])
 
         # 3. Video boundary preserves VIDEO/ESTIMATED provenance strictly
         vr = self.client.post("/api/v1/video-runs", json={"intersection_id": "CAM_1", "source_label": "sample"})
@@ -186,38 +190,92 @@ class TestBackendApiV1(unittest.TestCase):
             self.assertEqual(hist.status_code, 200)
             self.assertEqual(hist.get_json()["status"], "COMPLETED")
             self.assertEqual(rclient.get(f"/api/v1/runs/{rid2}/metrics").status_code, 200)
+            self.assertIn("I1", rclient.get(f"/api/v1/runs/{rid2}/snapshot").get_json()["intersections"])
             self.assertEqual(rclient.get("/api/v1/runs?run_type=multi_intersection").get_json()["total"], 1)
             self.assertEqual(rclient.delete(f"/api/v1/runs/{rid1}").status_code, 200)
             self.assertEqual(rclient.get(f"/api/v1/runs/{rid1}").status_code, 404)
         finally:
             restarted_app.extensions["session_manager"].shutdown()
 
-    def test_comparison_api_identical_trace_and_ablation(self) -> None:
-        res = self.client.post(
-            "/api/v1/comparisons",
-            json={
-                "run_type": "multi_intersection",
-                "scenario": "congested_downstream",
-                "duration_sec": 40.0,
-                "tick_dt_sec": 0.5,
-                "seed": 7,
-                "algorithms": ["fixed_time", "hybrid"],
-                "include_coordination_ablation": True,
-            },
-        )
-        self.assertEqual(res.status_code, 201)
-        data = res.get_json()
-        cid = data["comparison_id"]
+    def test_comparison_api_async_202_progress_and_full_telemetry(self) -> None:
+        comp_body = {
+            "run_type": "multi_intersection",
+            "scenario": "congested_downstream",
+            "duration_sec": 40.0,
+            "tick_dt_sec": 0.5,
+            "observation_interval_sec": 2.0,
+            "seed": 7,
+            "algorithms": ["fixed_time", "hybrid"],
+            "include_coordination_ablation": True,
+        }
+        res = self.client.post("/api/v1/comparisons", json=comp_body)
+        self.assertEqual(res.status_code, 202)
+        created_comp = res.get_json()
+        cid = created_comp["comparison_id"]
+        self.assertEqual(created_comp["total_members"], 6)
+        self.assertIn(created_comp["status"], {"CREATED", "RUNNING", "COMPLETED"})
+
+        data = self.app.extensions["session_manager"].wait_for_comparison(cid)
         self.assertEqual(data["status"], "COMPLETED")
-        # 2 base algorithms + 4 ablation variants = 6 runs sharing exact trace hash
+        self.assertEqual(data["completed_members"], 6)
+        self.assertEqual(data["failed_members"], 0)
+        self.assertAlmostEqual(data["progress_pct"], 100.0, places=2)
         self.assertEqual(len(data["members"]), 6)
+
+        # Verify every member persisted full observations, transitions, links, and vehicles (not just final summary)
         for member in data["members"]:
+            m_rid = member["run_id"]
             self.assertTrue(member["conservation_verified"])
             self.assertIsNotNone(member["metrics"])
+            self.assertGreater(self.client.get(f"/api/v1/runs/{m_rid}/observations").get_json()["total"], 0)
+            self.assertGreater(self.client.get(f"/api/v1/runs/{m_rid}/links").get_json()["observations"]["total"], 0)
+            self.assertGreater(self.client.get(f"/api/v1/runs/{m_rid}/signals").get_json()["transitions"]["total"], 0)
+            self.assertGreater(self.client.get(f"/api/v1/runs/{m_rid}/vehicles").get_json()["vehicles"]["total"], 0)
 
         got = self.client.get(f"/api/v1/comparisons/{cid}")
         self.assertEqual(got.status_code, 200)
         self.assertEqual(len(got.get_json()["members"]), 6)
+
+    def test_starvation_trigger_and_resolution_persistence_across_restart(self) -> None:
+        res = self.client.post(
+            "/api/v1/runs",
+            json={
+                "run_type": "single_intersection",
+                "algorithm": "hybrid",
+                "scenario": "low_density_starvation",
+                "duration_sec": 180.0,
+                "tick_dt_sec": 0.5,
+                "observation_interval_sec": 5.0,
+                "seed": 42,
+                "starvation_enabled": True,
+                "auto_start": True,
+            },
+        )
+        self.assertEqual(res.status_code, 201)
+        rid = res.get_json()["run_id"]
+        done = self.app.extensions["session_manager"].wait_for_run(rid, timeout_sec=60.0)
+        self.assertEqual(done["status"], "COMPLETED")
+        self.assertTrue(done["telemetry_complete"])
+
+        starv_data = self.client.get(f"/api/v1/runs/{rid}/starvation-events?limit=200").get_json()
+        events = starv_data["items"]
+        event_types = [ev["event_type"] for ev in events]
+        self.assertIn("starvation_triggered", event_types)
+        self.assertIn("starvation_resolved", event_types)
+        # Verify sequence uniqueness and exact count match with engine summary
+        seqs = [(ev["intersection_id"], ev["sequence_id"]) for ev in events]
+        self.assertEqual(len(seqs), len(set(seqs)))
+        self.assertEqual(starv_data["total"], done["metrics"]["summary"]["starvation_event_count"])
+
+        # Survives restart cleanly
+        self.app.extensions["session_manager"].shutdown()
+        restarted = create_app(db_path=self.db_path, testing=True)
+        try:
+            rc = restarted.test_client()
+            after_starv = rc.get(f"/api/v1/runs/{rid}/starvation-events?limit=200").get_json()
+            self.assertEqual(after_starv["total"], starv_data["total"])
+        finally:
+            restarted.extensions["session_manager"].shutdown()
 
 
 if __name__ == "__main__":

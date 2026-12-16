@@ -229,6 +229,34 @@ class TrafficRepository:
         *,
         status: Optional[str] = None,
         current_sim_time_sec: Optional[float] = None,
+        cursor_gaps_detected: Optional[int] = None,
+        telemetry_complete: Optional[bool] = None,
+        started_at_utc: Optional[str] = None,
+        completed_at_utc: Optional[str] = None,
+        error_message: Optional[str] = None,
+    ) -> None:
+        with self._db.transaction(write=True) as conn:
+            self._write_run_status(
+                conn,
+                run_id,
+                status=status,
+                current_sim_time_sec=current_sim_time_sec,
+                cursor_gaps_detected=cursor_gaps_detected,
+                telemetry_complete=telemetry_complete,
+                started_at_utc=started_at_utc,
+                completed_at_utc=completed_at_utc,
+                error_message=error_message,
+            )
+
+    @staticmethod
+    def _write_run_status(
+        conn: sqlite3.Connection,
+        run_id: str,
+        *,
+        status: Optional[str] = None,
+        current_sim_time_sec: Optional[float] = None,
+        cursor_gaps_detected: Optional[int] = None,
+        telemetry_complete: Optional[bool] = None,
         started_at_utc: Optional[str] = None,
         completed_at_utc: Optional[str] = None,
         error_message: Optional[str] = None,
@@ -241,6 +269,12 @@ class TrafficRepository:
         if current_sim_time_sec is not None:
             clauses.append("current_sim_time_sec = ?")
             params.append(float(current_sim_time_sec))
+        if cursor_gaps_detected is not None:
+            clauses.append("cursor_gaps_detected = ?")
+            params.append(int(cursor_gaps_detected))
+        if telemetry_complete is not None:
+            clauses.append("telemetry_complete = ?")
+            params.append(1 if telemetry_complete else 0)
         if started_at_utc is not None:
             clauses.append("started_at_utc = COALESCE(started_at_utc, ?)")
             params.append(started_at_utc)
@@ -251,11 +285,10 @@ class TrafficRepository:
             clauses.append("error_message = ?")
             params.append(error_message)
         params.append(run_id)
-        with self._db.transaction(write=True) as conn:
-            conn.execute(
-                f"UPDATE simulation_runs SET {', '.join(clauses)} WHERE run_id = ?",
-                tuple(params),
-            )
+        conn.execute(
+            f"UPDATE simulation_runs SET {', '.join(clauses)} WHERE run_id = ?",
+            tuple(params),
+        )
 
     def get_run(self, run_id: str) -> Optional[Dict[str, Any]]:
         with self._db.transaction(write=False) as conn:
@@ -263,7 +296,7 @@ class TrafficRepository:
             if row is None:
                 return None
             out = _row_to_dict(row)
-            for bkey in ("starvation_enabled", "coordination_enabled", "spillback_aware", "green_wave_enabled"):
+            for bkey in ("starvation_enabled", "coordination_enabled", "spillback_aware", "green_wave_enabled", "telemetry_complete"):
                 out[bkey] = bool(out[bkey])
 
             cfg_row = conn.execute("SELECT * FROM run_configurations WHERE run_id = ?", (run_id,)).fetchone()
@@ -309,7 +342,11 @@ class TrafficRepository:
                     "per_intersection": json.loads(met_row["per_intersection_json"]),
                     "per_link": json.loads(met_row["per_link_json"]),
                     "conservation_verified": bool(met_row["conservation_verified"]),
+                    "cursor_gaps_detected": int(met_row["cursor_gaps_detected"]),
+                    "telemetry_complete": bool(met_row["telemetry_complete"]),
                 }
+                if met_row["last_snapshot_json"] is not None:
+                    out["last_snapshot"] = json.loads(met_row["last_snapshot_json"])
             return out
 
     def list_runs(
@@ -359,7 +396,7 @@ class TrafficRepository:
             items: List[Dict[str, Any]] = []
             for row in rows:
                 d = _row_to_dict(row)
-                for bkey in ("starvation_enabled", "coordination_enabled", "spillback_aware", "green_wave_enabled"):
+                for bkey in ("starvation_enabled", "coordination_enabled", "spillback_aware", "green_wave_enabled", "telemetry_complete"):
                     d[bkey] = bool(d[bkey])
                 if d.get("conservation_verified") is not None:
                     d["conservation_verified"] = bool(d["conservation_verified"])
@@ -375,6 +412,105 @@ class TrafficRepository:
     # ------------------------------------------------------------------
     # Observations & Events (Idempotent Batch Inserts)
     # ------------------------------------------------------------------
+    def persist_telemetry_atomically(
+        self,
+        run_id: str,
+        *,
+        lane_rows: Sequence[Tuple[Any, ...]] = (),
+        link_rows: Sequence[Tuple[Any, ...]] = (),
+        decision_rows: Sequence[Tuple[Any, ...]] = (),
+        transition_rows: Sequence[Tuple[Any, ...]] = (),
+        starvation_rows: Sequence[Tuple[Any, ...]] = (),
+        coordination_rows: Sequence[Tuple[Any, ...]] = (),
+        vehicle_rows: Sequence[Tuple[Any, ...]] = (),
+        transfer_rows: Sequence[Tuple[Any, ...]] = (),
+        metrics_payload: Optional[Dict[str, Any]] = None,
+        last_snapshot: Optional[Dict[str, Any]] = None,
+        status: Optional[str] = None,
+        current_sim_time_sec: Optional[float] = None,
+        cursor_gaps_detected: Optional[int] = None,
+        telemetry_complete: Optional[bool] = None,
+        completed_at_utc: Optional[str] = None,
+        error_message: Optional[str] = None,
+    ) -> None:
+        """Persist observations, events, vehicles, metrics, and run state in ONE atomic transaction.
+
+        If any SQLite operation raises, the entire transaction rolls back cleanly so callers
+        can keep cursors unchanged and retry safely without dropping or duplicating events.
+        """
+        with self._db.transaction(write=True) as conn:
+            self._write_observations(conn, lane_rows=lane_rows, link_rows=link_rows)
+            self._write_decisions(conn, decision_rows)
+            self._write_transitions(conn, transition_rows)
+            self._write_starvation(conn, starvation_rows)
+            self._write_coordination(conn, coordination_rows)
+            self._write_vehicles_and_transfers(conn, vehicle_rows=vehicle_rows, transfer_rows=transfer_rows)
+            if metrics_payload is not None:
+                self._write_metrics(
+                    conn,
+                    run_id=run_id,
+                    last_snapshot_json=(
+                        json.dumps(last_snapshot, sort_keys=True, ensure_ascii=True)
+                        if last_snapshot is not None
+                        else None
+                    ),
+                    cursor_gaps_detected=int(cursor_gaps_detected or 0),
+                    telemetry_complete=(True if telemetry_complete is None else bool(telemetry_complete)),
+                    **metrics_payload,
+                )
+            if (
+                status is not None
+                or current_sim_time_sec is not None
+                or cursor_gaps_detected is not None
+                or telemetry_complete is not None
+                or completed_at_utc is not None
+                or error_message is not None
+            ):
+                self._write_run_status(
+                    conn,
+                    run_id,
+                    status=status,
+                    current_sim_time_sec=current_sim_time_sec,
+                    cursor_gaps_detected=cursor_gaps_detected,
+                    telemetry_complete=telemetry_complete,
+                    completed_at_utc=completed_at_utc,
+                    error_message=error_message,
+                )
+
+    @staticmethod
+    def _write_observations(
+        conn: sqlite3.Connection,
+        *,
+        lane_rows: Sequence[Tuple[Any, ...]] = (),
+        link_rows: Sequence[Tuple[Any, ...]] = (),
+    ) -> None:
+        if lane_rows:
+            conn.executemany(
+                """
+                INSERT OR IGNORE INTO lane_observations (
+                    run_id, timestamp_sec, intersection_id, lane_id, approach,
+                    lane_role, scheduling_eligible, observation_available,
+                    source_type, metric_precision, occupancy_count, queued_count,
+                    overflow_count, cumulative_count, discharged_count, pcu_load,
+                    queued_pcu, overflow_pcu, density_score, congestion_level,
+                    oldest_queued_wait_sec, avg_queued_wait_sec, aging_score,
+                    starvation_triggered, downstream_occupancy, green_wave_bonus, signal_light
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                lane_rows,
+            )
+        if link_rows:
+            conn.executemany(
+                """
+                INSERT OR IGNORE INTO link_observations (
+                    run_id, timestamp_sec, link_id, occupied_pcu, reserved_pcu,
+                    capacity_pcu, occupancy_ratio, waiting_at_downstream_pcu,
+                    available_receiving_pcu
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                link_rows,
+            )
+
     def record_observations_batch(
         self,
         run_id: str,
@@ -385,37 +521,11 @@ class TrafficRepository:
         if not lane_rows and not link_rows:
             return
         with self._db.transaction(write=True) as conn:
-            if lane_rows:
-                conn.executemany(
-                    """
-                    INSERT OR IGNORE INTO lane_observations (
-                        run_id, timestamp_sec, intersection_id, lane_id, approach,
-                        lane_role, scheduling_eligible, observation_available,
-                        source_type, metric_precision, occupancy_count, queued_count,
-                        overflow_count, cumulative_count, discharged_count, pcu_load,
-                        queued_pcu, overflow_pcu, density_score, congestion_level,
-                        oldest_queued_wait_sec, avg_queued_wait_sec, aging_score,
-                        starvation_triggered, downstream_occupancy, green_wave_bonus, signal_light
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    lane_rows,
-                )
-            if link_rows:
-                conn.executemany(
-                    """
-                    INSERT OR IGNORE INTO link_observations (
-                        run_id, timestamp_sec, link_id, occupied_pcu, reserved_pcu,
-                        capacity_pcu, occupancy_ratio, waiting_at_downstream_pcu,
-                        available_receiving_pcu
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    link_rows,
-                )
+            self._write_observations(conn, lane_rows=lane_rows, link_rows=link_rows)
 
-    def record_scheduling_decisions_batch(self, rows: Sequence[Tuple[Any, ...]]) -> None:
-        if not rows:
-            return
-        with self._db.transaction(write=True) as conn:
+    @staticmethod
+    def _write_decisions(conn: sqlite3.Connection, rows: Sequence[Tuple[Any, ...]]) -> None:
+        if rows:
             conn.executemany(
                 """
                 INSERT OR IGNORE INTO scheduling_decisions (
@@ -429,10 +539,15 @@ class TrafficRepository:
                 rows,
             )
 
-    def record_signal_transitions_batch(self, rows: Sequence[Tuple[Any, ...]]) -> None:
+    def record_scheduling_decisions_batch(self, rows: Sequence[Tuple[Any, ...]]) -> None:
         if not rows:
             return
         with self._db.transaction(write=True) as conn:
+            self._write_decisions(conn, rows)
+
+    @staticmethod
+    def _write_transitions(conn: sqlite3.Connection, rows: Sequence[Tuple[Any, ...]]) -> None:
+        if rows:
             conn.executemany(
                 """
                 INSERT OR IGNORE INTO signal_transitions (
@@ -446,10 +561,15 @@ class TrafficRepository:
                 rows,
             )
 
-    def record_starvation_events_batch(self, rows: Sequence[Tuple[Any, ...]]) -> None:
+    def record_signal_transitions_batch(self, rows: Sequence[Tuple[Any, ...]]) -> None:
         if not rows:
             return
         with self._db.transaction(write=True) as conn:
+            self._write_transitions(conn, rows)
+
+    @staticmethod
+    def _write_starvation(conn: sqlite3.Connection, rows: Sequence[Tuple[Any, ...]]) -> None:
+        if rows:
             conn.executemany(
                 """
                 INSERT OR IGNORE INTO starvation_events (
@@ -462,10 +582,15 @@ class TrafficRepository:
                 rows,
             )
 
-    def record_coordination_events_batch(self, rows: Sequence[Tuple[Any, ...]]) -> None:
+    def record_starvation_events_batch(self, rows: Sequence[Tuple[Any, ...]]) -> None:
         if not rows:
             return
         with self._db.transaction(write=True) as conn:
+            self._write_starvation(conn, rows)
+
+    @staticmethod
+    def _write_coordination(conn: sqlite3.Connection, rows: Sequence[Tuple[Any, ...]]) -> None:
+        if rows:
             conn.executemany(
                 """
                 INSERT OR IGNORE INTO coordination_events (
@@ -474,6 +599,53 @@ class TrafficRepository:
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 rows,
+            )
+
+    def record_coordination_events_batch(self, rows: Sequence[Tuple[Any, ...]]) -> None:
+        if not rows:
+            return
+        with self._db.transaction(write=True) as conn:
+            self._write_coordination(conn, rows)
+
+    @staticmethod
+    def _write_vehicles_and_transfers(
+        conn: sqlite3.Connection,
+        *,
+        vehicle_rows: Sequence[Tuple[Any, ...]],
+        transfer_rows: Sequence[Tuple[Any, ...]],
+    ) -> None:
+        if vehicle_rows:
+            conn.executemany(
+                """
+                INSERT INTO vehicle_records (
+                    run_id, vehicle_id, vehicle_type, pcu_weight, route_json,
+                    entry_intersection_id, entry_approach, network_entry_time_sec,
+                    service_start_time_sec, final_exit_time_sec, total_network_wait_sec,
+                    accumulated_overflow_wait_sec, link_end_wait_sec, total_transit_sec,
+                    accumulated_service_sec, hops_completed, status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(run_id, vehicle_id) DO UPDATE SET
+                    service_start_time_sec = excluded.service_start_time_sec,
+                    final_exit_time_sec = excluded.final_exit_time_sec,
+                    total_network_wait_sec = excluded.total_network_wait_sec,
+                    accumulated_overflow_wait_sec = excluded.accumulated_overflow_wait_sec,
+                    link_end_wait_sec = excluded.link_end_wait_sec,
+                    total_transit_sec = excluded.total_transit_sec,
+                    accumulated_service_sec = excluded.accumulated_service_sec,
+                    hops_completed = excluded.hops_completed,
+                    status = excluded.status
+                """,
+                vehicle_rows,
+            )
+        if transfer_rows:
+            conn.executemany(
+                """
+                INSERT OR IGNORE INTO vehicle_transfer_events (
+                    run_id, vehicle_id, transfer_seq, timestamp_sec, event_type,
+                    from_intersection_id, from_approach, to_intersection_id, to_approach, link_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                transfer_rows,
             )
 
     def persist_vehicles_and_transfers(
@@ -485,42 +657,11 @@ class TrafficRepository:
         if not vehicle_rows and not transfer_rows:
             return
         with self._db.transaction(write=True) as conn:
-            if vehicle_rows:
-                conn.executemany(
-                    """
-                    INSERT INTO vehicle_records (
-                        run_id, vehicle_id, vehicle_type, pcu_weight, route_json,
-                        entry_intersection_id, entry_approach, network_entry_time_sec,
-                        service_start_time_sec, final_exit_time_sec, total_network_wait_sec,
-                        accumulated_overflow_wait_sec, link_end_wait_sec, total_transit_sec,
-                        accumulated_service_sec, hops_completed, status
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(run_id, vehicle_id) DO UPDATE SET
-                        service_start_time_sec = excluded.service_start_time_sec,
-                        final_exit_time_sec = excluded.final_exit_time_sec,
-                        total_network_wait_sec = excluded.total_network_wait_sec,
-                        accumulated_overflow_wait_sec = excluded.accumulated_overflow_wait_sec,
-                        link_end_wait_sec = excluded.link_end_wait_sec,
-                        total_transit_sec = excluded.total_transit_sec,
-                        accumulated_service_sec = excluded.accumulated_service_sec,
-                        hops_completed = excluded.hops_completed,
-                        status = excluded.status
-                    """,
-                    vehicle_rows,
-                )
-            if transfer_rows:
-                conn.executemany(
-                    """
-                    INSERT OR IGNORE INTO vehicle_transfer_events (
-                        run_id, vehicle_id, transfer_seq, timestamp_sec, event_type,
-                        from_intersection_id, from_approach, to_intersection_id, to_approach, link_id
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    transfer_rows,
-                )
+            self._write_vehicles_and_transfers(conn, vehicle_rows=vehicle_rows, transfer_rows=transfer_rows)
 
-    def save_run_metrics(
-        self,
+    @staticmethod
+    def _write_metrics(
+        conn: sqlite3.Connection,
         *,
         run_id: str,
         summary: Dict[str, Any],
@@ -542,67 +683,83 @@ class TrafficRepository:
         starvation_event_count: int,
         controller_override_count: int,
         signal_transition_count: int,
+        ordinary_green_link_admissions: int = 0,
+        last_snapshot_json: Optional[str] = None,
+        cursor_gaps_detected: int = 0,
+        telemetry_complete: bool = True,
     ) -> None:
         now_utc = utc_now_iso()
+        conn.execute(
+            """
+            INSERT INTO run_metrics (
+                run_id, summary_json, per_intersection_json, per_link_json, last_snapshot_json,
+                conservation_verified, cursor_gaps_detected, telemetry_complete,
+                total_arrivals, total_departures, total_internal_transfers, final_network_exits,
+                completed_avg_wait_sec, observed_all_avg_wait_sec,
+                throughput_vpm, peak_density, peak_link_occupancy_ratio,
+                stop_bar_spillback_movement_seconds, green_wave_recommendation_count,
+                ordinary_green_link_admissions, realized_green_wave_admissions,
+                starvation_event_count, controller_override_count, signal_transition_count,
+                updated_at_utc
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(run_id) DO UPDATE SET
+                summary_json = excluded.summary_json,
+                per_intersection_json = excluded.per_intersection_json,
+                per_link_json = excluded.per_link_json,
+                last_snapshot_json = COALESCE(excluded.last_snapshot_json, run_metrics.last_snapshot_json),
+                conservation_verified = excluded.conservation_verified,
+                cursor_gaps_detected = excluded.cursor_gaps_detected,
+                telemetry_complete = excluded.telemetry_complete,
+                total_arrivals = excluded.total_arrivals,
+                total_departures = excluded.total_departures,
+                total_internal_transfers = excluded.total_internal_transfers,
+                final_network_exits = excluded.final_network_exits,
+                completed_avg_wait_sec = excluded.completed_avg_wait_sec,
+                observed_all_avg_wait_sec = excluded.observed_all_avg_wait_sec,
+                throughput_vpm = excluded.throughput_vpm,
+                peak_density = excluded.peak_density,
+                peak_link_occupancy_ratio = excluded.peak_link_occupancy_ratio,
+                stop_bar_spillback_movement_seconds = excluded.stop_bar_spillback_movement_seconds,
+                green_wave_recommendation_count = excluded.green_wave_recommendation_count,
+                ordinary_green_link_admissions = excluded.ordinary_green_link_admissions,
+                realized_green_wave_admissions = excluded.realized_green_wave_admissions,
+                starvation_event_count = excluded.starvation_event_count,
+                controller_override_count = excluded.controller_override_count,
+                signal_transition_count = excluded.signal_transition_count,
+                updated_at_utc = excluded.updated_at_utc
+            """,
+            (
+                run_id,
+                json.dumps(summary, sort_keys=True, ensure_ascii=True),
+                json.dumps(per_intersection, sort_keys=True, ensure_ascii=True),
+                json.dumps(per_link, sort_keys=True, ensure_ascii=True),
+                last_snapshot_json,
+                1 if conservation_verified else 0,
+                int(cursor_gaps_detected),
+                1 if telemetry_complete else 0,
+                int(total_arrivals),
+                int(total_departures),
+                int(total_internal_transfers),
+                int(final_network_exits),
+                completed_avg_wait_sec,
+                float(observed_all_avg_wait_sec),
+                float(throughput_vpm),
+                float(peak_density),
+                peak_link_occupancy_ratio,
+                float(stop_bar_spillback_movement_seconds),
+                int(green_wave_recommendation_count),
+                int(ordinary_green_link_admissions),
+                int(realized_green_wave_admissions),
+                int(starvation_event_count),
+                int(controller_override_count),
+                int(signal_transition_count),
+                now_utc,
+            ),
+        )
+
+    def save_run_metrics(self, **kwargs: Any) -> None:
         with self._db.transaction(write=True) as conn:
-            conn.execute(
-                """
-                INSERT INTO run_metrics (
-                    run_id, summary_json, per_intersection_json, per_link_json,
-                    conservation_verified, total_arrivals, total_departures,
-                    total_internal_transfers, final_network_exits,
-                    completed_avg_wait_sec, observed_all_avg_wait_sec,
-                    throughput_vpm, peak_density, peak_link_occupancy_ratio,
-                    stop_bar_spillback_movement_seconds, green_wave_recommendation_count,
-                    realized_green_wave_admissions, starvation_event_count,
-                    controller_override_count, signal_transition_count, updated_at_utc
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(run_id) DO UPDATE SET
-                    summary_json = excluded.summary_json,
-                    per_intersection_json = excluded.per_intersection_json,
-                    per_link_json = excluded.per_link_json,
-                    conservation_verified = excluded.conservation_verified,
-                    total_arrivals = excluded.total_arrivals,
-                    total_departures = excluded.total_departures,
-                    total_internal_transfers = excluded.total_internal_transfers,
-                    final_network_exits = excluded.final_network_exits,
-                    completed_avg_wait_sec = excluded.completed_avg_wait_sec,
-                    observed_all_avg_wait_sec = excluded.observed_all_avg_wait_sec,
-                    throughput_vpm = excluded.throughput_vpm,
-                    peak_density = excluded.peak_density,
-                    peak_link_occupancy_ratio = excluded.peak_link_occupancy_ratio,
-                    stop_bar_spillback_movement_seconds = excluded.stop_bar_spillback_movement_seconds,
-                    green_wave_recommendation_count = excluded.green_wave_recommendation_count,
-                    realized_green_wave_admissions = excluded.realized_green_wave_admissions,
-                    starvation_event_count = excluded.starvation_event_count,
-                    controller_override_count = excluded.controller_override_count,
-                    signal_transition_count = excluded.signal_transition_count,
-                    updated_at_utc = excluded.updated_at_utc
-                """,
-                (
-                    run_id,
-                    json.dumps(summary, sort_keys=True, ensure_ascii=True),
-                    json.dumps(per_intersection, sort_keys=True, ensure_ascii=True),
-                    json.dumps(per_link, sort_keys=True, ensure_ascii=True),
-                    1 if conservation_verified else 0,
-                    int(total_arrivals),
-                    int(total_departures),
-                    int(total_internal_transfers),
-                    int(final_network_exits),
-                    completed_avg_wait_sec,
-                    float(observed_all_avg_wait_sec),
-                    float(throughput_vpm),
-                    float(peak_density),
-                    peak_link_occupancy_ratio,
-                    float(stop_bar_spillback_movement_seconds),
-                    int(green_wave_recommendation_count),
-                    int(realized_green_wave_admissions),
-                    int(starvation_event_count),
-                    int(controller_override_count),
-                    int(signal_transition_count),
-                    now_utc,
-                ),
-            )
+            self._write_metrics(conn, **kwargs)
 
     # ------------------------------------------------------------------
     # Paginated & Filtered Queries
@@ -862,16 +1019,19 @@ class TrafficRepository:
         phase_plan: str,
         arrival_trace_hash: str,
         config: Dict[str, Any],
-        status: str = "RUNNING",
+        total_members: int,
+        status: str = "CREATED",
     ) -> None:
+        now_utc = utc_now_iso()
         with self._db.transaction(write=True) as conn:
             conn.execute(
                 """
                 INSERT INTO comparison_runs (
                     comparison_id, comparison_type, run_type, scenario, seed,
                     duration_sec, phase_plan, arrival_trace_hash, config_json,
-                    status, created_at_utc
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    status, total_members, completed_members, failed_members, progress_pct,
+                    created_at_utc, updated_at_utc
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0.0, ?, ?)
                 """,
                 (
                     comparison_id,
@@ -884,7 +1044,9 @@ class TrafficRepository:
                     arrival_trace_hash,
                     json.dumps(config, sort_keys=True, ensure_ascii=True),
                     status,
-                    utc_now_iso(),
+                    int(total_members),
+                    now_utc,
+                    now_utc,
                 ),
             )
 
@@ -898,12 +1060,64 @@ class TrafficRepository:
                 (comparison_id, run_id, label, int(member_order)),
             )
 
-    def update_comparison_status(self, comparison_id: str, status: str) -> None:
+    def update_comparison_progress(
+        self,
+        comparison_id: str,
+        *,
+        status: Optional[str] = None,
+        completed_members: Optional[int] = None,
+        failed_members: Optional[int] = None,
+        progress_pct: Optional[float] = None,
+        started_at_utc: Optional[str] = None,
+        completed_at_utc: Optional[str] = None,
+        error_message: Optional[str] = None,
+    ) -> None:
+        clauses = ["updated_at_utc = ?"]
+        params: List[Any] = [utc_now_iso()]
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status)
+        if completed_members is not None:
+            clauses.append("completed_members = ?")
+            params.append(int(completed_members))
+        if failed_members is not None:
+            clauses.append("failed_members = ?")
+            params.append(int(failed_members))
+        if progress_pct is not None:
+            clauses.append("progress_pct = ?")
+            params.append(max(0.0, min(100.0, float(progress_pct))))
+        if started_at_utc is not None:
+            clauses.append("started_at_utc = COALESCE(started_at_utc, ?)")
+            params.append(started_at_utc)
+        if completed_at_utc is not None:
+            clauses.append("completed_at_utc = ?")
+            params.append(completed_at_utc)
+        if error_message is not None:
+            clauses.append("error_message = ?")
+            params.append(error_message)
+        params.append(comparison_id)
         with self._db.transaction(write=True) as conn:
             conn.execute(
-                "UPDATE comparison_runs SET status = ? WHERE comparison_id = ?",
-                (status, comparison_id),
+                f"UPDATE comparison_runs SET {', '.join(clauses)} WHERE comparison_id = ?",
+                tuple(params),
             )
+
+    def list_comparisons(self, *, status: Optional[str] = None, limit: int = 50, offset: int = 0) -> Dict[str, Any]:
+        where = "WHERE status = ?" if status is not None else ""
+        params: List[Any] = [status] if status is not None else []
+        with self._db.transaction(write=False) as conn:
+            cnt = conn.execute(f"SELECT COUNT(*) AS cnt FROM comparison_runs {where}", tuple(params)).fetchone()
+            total = int(cnt["cnt"]) if cnt else 0
+            rows = conn.execute(
+                f"SELECT * FROM comparison_runs {where} ORDER BY created_at_utc DESC LIMIT ? OFFSET ?",
+                tuple(params + [int(limit), int(offset)]),
+            ).fetchall()
+            items = []
+            for r in rows:
+                d = _row_to_dict(r)
+                d["config"] = json.loads(d.pop("config_json"))
+                items.append(d)
+        return {"total": total, "limit": int(limit), "offset": int(offset), "items": items}
 
     def get_comparison(self, comparison_id: str) -> Optional[Dict[str, Any]]:
         with self._db.transaction(write=False) as conn:
