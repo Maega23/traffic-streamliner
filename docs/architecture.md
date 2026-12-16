@@ -17,18 +17,21 @@
 - **Blocked-Phase Eligibility & Hybrid Downstream Limitation:** `blocked_phases` excludes restricted phases even when `starvation_triggered=True`. Prior to Phase 9, `downstream_occupancy` is an external phase-level input without turning-split modeling.
 
 ## 3. Phase 6 Signal Controller FSM (`control/signal_controller.py`)
-- **Simulation-Only Scope:** Pure deterministic FSM driven by explicit simulation timestamps (`advance_to` / `step`); zero `time.sleep()`, wall-clock timing, or physical controller integration.
-- **Safe Initialization & Reset:** Starts in `ALL_RED` (all approaches `RED`) for `initial_all_red_sec` (`2.0s`).
-- **State Transition Table:**
-  - `ALL_RED` (elapsed `>= target`, eligible unblocked `pending_phase_id`) $\to$ `GREEN`
-  - `GREEN` (switch requested & `continuous_green >= min_green_sec`, OR `continuous_green >= max_green_sec`, OR active phase blocked) $\to$ `YELLOW` (`3.0s`)
-  - `YELLOW` (elapsed `>= yellow_sec`) $\to$ `ALL_RED` (`2.0s`)
-  - `ALL_RED` (all phases blocked or no alternative after max green) $\to$ hold `ALL_RED`
+- **Simulation-Only Scope:** Pure deterministic FSM driven by explicit simulation timestamps (`advance_to` / `advance_with_scheduler` / `step`); zero `time.sleep()`, wall-clock timing, or physical controller integration.
+- **Decision Cadence & Green Commitment Policy:**
+  - `GreenCommitmentPolicy.NON_PREEMPTIVE` + `SchedulingCadence.ON_PHASE_BOUNDARY` (default for Fixed-Time `30.0s` and Round Robin `20.0s`): preserves full committed green duration unless terminated by `max_green_sec` or active-phase blockage.
+  - `GreenCommitmentPolicy.EARLY_SWITCH_AFTER_MIN_GREEN` + `SchedulingCadence.ADAPTIVE_INTERVAL` (default for FCFS, Priority, Hybrid): permits early switching after `min_green_sec = 10.0s`.
+  - `advance_with_scheduler()` stops at exact boundaries and decision checkpoints so schedulers never receive stale pre-advance phase state.
+- **Event Ordering & Timestamp Discipline:** `submit_recommendation(timestamp_sec=...)` rejects non-matching future/past timestamps. In `advance_to(target_ts)`, clock advances firing intermediate boundaries `< target_ts`, then `blocked_phases` updates at `target_ts`, then `recommendation` at `target_ts`, then boundaries right at `target_ts`. Active-phase blockage immediately enters `YELLOW -> ALL_RED` (documented exceptional early clearance) while preserving pending durations where valid and tagging all controller-generated fallbacks with `controller_override=True`.
+- **Duration Audit & History Retention:** Separates `recommended_green_sec`, `committed_green_sec`, and `actual_green_sec`, with configurable `max_transition_history` (`1000`) and monotonic cursor retrieval (`get_transitions_since`).
 - **Conflict Matrix & `2_phase` Abstraction:** Symmetric conflict matrix validated at startup and asserted on every state change. `2_phase` (`PHASE_NS`, `PHASE_EW`) is a simplified simulation abstraction and does not assert conflict-free unprotected real-world turning movements.
-- **Same-Phase Extension & Max Continuous Green:** Repeated same-phase recommendations extend `GREEN` only up to `max_green_sec - continuous_green_sec` without resetting `continuous_green_sec`, preserving `latest_recommendation` separately from `executed_decision`.
-- **Clearance Handling:** `YELLOW` allows updating `pending_phase_id` without shortening `yellow_sec`; active `ALL_RED` locks `pending_phase_id` unless resting with `pending_phase_id=None`.
 
-## 4. Control Pipeline Data Flow (Coordination Before Scheduling)
+## 4. Phase 7 Starvation Monitor (`control/starvation.py`)
+- **Eligible Monitoring Only:** Evaluates `scheduling_eligible` `LaneRole.INCOMING` lanes only using oldest currently queued vehicle waiting time (never average wait, total travel time, or signal red duration) and aging score $\min(1.0, (W / W_{\max})^{\alpha})$.
+- **No Telemetry Fabrication & Explicit States:** Never fabricates waiting time on `observation_available=False` or missing/untracked arrival data (`UNKNOWN_UNAVAILABLE` / `UNKNOWN_OCCLUDED`), preserves `SourceType` and `MetricPrecision`, prevents per-tick duplicate trigger events, and preserves waiting history across insufficient `GREEN` service.
+- **Resolution & Safety Boundaries:** Resolves only on verified `queued_count == 0` (`RESOLVED_QUEUE_CLEARED`) or verified oldest queued wait dropping below `max_wait_sec` (`RESOLVED_BELOW_THRESHOLD`). Blocked starved phases are reported (`blocked=True`) but excluded from unblocked selection; `max_wait_sec = 90.0s` is a priority intervention trigger, not a mathematical hard guarantee. When `starvation.enabled = false`, aging and starvation overrides are zeroed without altering traffic demand or independent baseline schedulers.
+
+## 5. Control Pipeline Data Flow (Coordination Before Scheduling)
 
 ```mermaid
 flowchart LR

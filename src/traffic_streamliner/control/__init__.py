@@ -1,4 +1,4 @@
-"""Signal FSM controller, starvation prevention, and multi-intersection coordinator."""
+"""Traffic signal control, starvation monitoring, and phase state machine abstractions."""
 
 from traffic_streamliner.control.signal_controller import (
     ConflictInvariantError,
@@ -6,9 +6,26 @@ from traffic_streamliner.control.signal_controller import (
     ControllerInputError,
     ControllerState,
     ExecutedDecision,
+    GreenCommitmentPolicy,
+    RecommendationAuditRecord,
+    SchedulingCadence,
     SignalController,
     SignalTransitionEvent,
+    default_cadence_for_algorithm,
     validate_conflict_matrix,
+)
+from traffic_streamliner.control.starvation import (
+    LaneStarvationStatus,
+    StarvationError,
+    StarvationEvent,
+    StarvationEventType,
+    StarvationInputError,
+    StarvationMonitor,
+    StarvationResolutionStatus,
+    StarvationSnapshotResult,
+    StarvationSummary,
+    StarvedPhaseRank,
+    compute_aging_score,
 )
 
 __all__ = [
@@ -17,7 +34,22 @@ __all__ = [
     "ControllerInputError",
     "ControllerState",
     "ExecutedDecision",
+    "GreenCommitmentPolicy",
+    "LaneStarvationStatus",
+    "RecommendationAuditRecord",
+    "SchedulingCadence",
     "SignalController",
     "SignalTransitionEvent",
+    "StarvationError",
+    "StarvationEvent",
+    "StarvationEventType",
+    "StarvationInputError",
+    "StarvationMonitor",
+    "StarvationResolutionStatus",
+    "StarvationSnapshotResult",
+    "StarvationSummary",
+    "StarvedPhaseRank",
+    "compute_aging_score",
+    "default_cadence_for_algorithm",
     "validate_conflict_matrix",
 ]

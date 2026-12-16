@@ -59,6 +59,7 @@ density:
 signal_control:
   # Supported options: "4_approach" (default: N, S, E, W individually) or "2_phase" (NS, EW)
   phase_plan: "4_approach"
+  max_transition_history: 1000
   timings:
     min_green_sec: 10.0
     max_green_sec: 60.0

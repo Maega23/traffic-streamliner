@@ -15,9 +15,12 @@ from traffic_streamliner.core.models import (
 from traffic_streamliner.control import (
     ControllerError,
     ControllerInputError,
+    GreenCommitmentPolicy,
+    SchedulingCadence,
     SignalController,
     validate_conflict_matrix,
 )
+from traffic_streamliner.scheduling import create_scheduler
 
 
 def _rec(
@@ -273,3 +276,181 @@ def test_invalid_inputs_non_monotonic_timestamps_reset_and_reproducibility() -> 
     ctrl.advance_to(10.0, recommendation=_rec("PHASE_N", 15.0))
     hist_b = [(e.timestamp_sec, e.next_state, e.next_phase_id) for e in ctrl.transition_history]
     assert hist_a == hist_b
+
+
+def test_fixed_time_and_round_robin_preserve_durations_and_cadence() -> None:
+    cfg = load_config()
+    phases = cfg.signal_control.build_phases()
+
+    from traffic_streamliner.core.models import (
+        CongestionLevel,
+        IntersectionSnapshot,
+        LaneRole,
+        LaneState,
+        MetricPrecision,
+        SourceType,
+        VehicleType,
+    )
+
+    def _dummy_snap(t_val: float, active_phase: str | None) -> IntersectionSnapshot:
+        lanes = {
+            app: LaneState(
+                lane_id=app,
+                approach=app,
+                timestamp_sec=t_val,
+                source_type=SourceType.SIMULATION,
+                metric_precision=MetricPrecision.MEASURED,
+                current_occupancy_count=2,
+                queued_count=2,
+                cumulative_count=2,
+                discharged_count=0,
+                vehicle_counts_by_type={VehicleType.CAR: 2},
+                pcu_load=2.0,
+                queued_pcu=2.0,
+                density_score=0.17,
+                congestion_level=CongestionLevel.LOW,
+                queued_wait_time_sec=5.0,
+                aging_score=0.0,
+                starvation_triggered=False,
+                throughput_vpm=0.0,
+                oldest_queued_arrival_sec=0.0,
+                lane_role=LaneRole.INCOMING,
+                scheduling_eligible=True,
+                observation_available=True,
+            )
+            for app in ("N", "S", "E", "W")
+        }
+        return IntersectionSnapshot(
+            intersection_id="I1",
+            timestamp_sec=t_val,
+            source_type=SourceType.SIMULATION,
+            metric_precision=MetricPrecision.MEASURED,
+            algorithm=SchedulingAlgorithm.FIXED_TIME,
+            phase_plan=PhasePlanType.FOUR_APPROACH,
+            active_phase_id=active_phase,
+            signal_state=SignalLight.GREEN,
+            remaining_sec=0.0,
+            assigned_green_sec=30.0,
+            lane_states=lanes,
+            approach_lights={a: SignalLight.RED for a in ("N", "S", "E", "W")},
+            total_discharged=0,
+            throughput_vpm=0.0,
+            avg_queued_wait_sec=0.0,
+            max_queued_wait_sec=0.0,
+        )
+
+    # Fixed-Time: two completed 30.0s greens even if polled mid-green at t=12s or via cadence
+    ft = create_scheduler(SchedulingAlgorithm.FIXED_TIME, cfg)
+    ctrl_ft = SignalController.from_config("I_FT", cfg.signal_control)
+    ctrl_ft.advance_with_scheduler(
+        75.0,
+        lambda st: ft.select_phase(
+            _dummy_snap(st.current_timestamp_sec, st.current_phase_id),
+            phases,
+            st.current_phase_id,
+            st.current_timestamp_sec,
+        ),
+    )
+    ft_actuals = [ev.actual_green_sec for ev in ctrl_ft.transition_history if ev.actual_green_sec is not None]
+    assert ft_actuals == pytest.approx([30.0, 30.0])
+
+    # Mid-green differing Fixed-Time submission at t=12s does NOT preempt 30s green
+    ft2 = create_scheduler(SchedulingAlgorithm.FIXED_TIME, cfg)
+    ctrl_ft2 = SignalController.from_config("I_FT2", cfg.signal_control)
+    ctrl_ft2.advance_to(2.0, recommendation=ft2.select_phase(_dummy_snap(2.0, None), phases, None, 2.0))
+    st12 = ctrl_ft2.advance_to(12.0, recommendation=ft2.select_phase(_dummy_snap(12.0, "PHASE_N"), phases, "PHASE_N", 12.0))
+    assert st12.signal_state == SignalLight.GREEN
+    assert st12.current_phase_id == "PHASE_N"
+    assert st12.committed_green_sec == pytest.approx(30.0)
+    assert st12.remaining_state_sec == pytest.approx(20.0)
+
+    # Round Robin: two completed 20.0s quanta
+    rr = create_scheduler(SchedulingAlgorithm.ROUND_ROBIN, cfg)
+    ctrl_rr = SignalController.from_config("I_RR", cfg.signal_control)
+    ctrl_rr.advance_with_scheduler(
+        55.0,
+        lambda st: rr.select_phase(
+            _dummy_snap(st.current_timestamp_sec, st.current_phase_id),
+            phases,
+            st.current_phase_id,
+            st.current_timestamp_sec,
+        ),
+    )
+    rr_actuals = [ev.actual_green_sec for ev in ctrl_rr.transition_history if ev.actual_green_sec is not None]
+    assert rr_actuals == pytest.approx([20.0, 20.0])
+
+
+def test_blockage_timestamp_submission_timestamp_and_pending_duration_preservation() -> None:
+    cfg = load_config()
+    ctrl = SignalController.from_config("I_BLK", cfg.signal_control)
+    ctrl.advance_to(2.0, recommendation=_rec("PHASE_N", 20.0))
+
+    # Ambiguous future-dated submit_recommendation MUST be rejected
+    with pytest.raises(ControllerInputError, match="does not match current controller timestamp"):
+        ctrl.submit_recommendation(_rec("PHASE_S", 20.0), timestamp_sec=10.0)
+
+    # Active-phase blockage via advance_to(10.0, blocked_phases={"PHASE_N"}) MUST occur at t=10.0, NOT t=2.0
+    st10 = ctrl.advance_to(
+        10.0,
+        recommendation=_rec("PHASE_S", 25.0),
+        blocked_phases={"PHASE_N"},
+    )
+    assert st10.signal_state == SignalLight.YELLOW
+    assert ctrl.transition_history[-1].timestamp_sec == pytest.approx(10.0)
+    assert ctrl.transition_history[-1].actual_green_sec == pytest.approx(8.0)
+    assert st10.pending_phase_id == "PHASE_S"
+    # Preserves valid pending green duration (25.0s) rather than replacing with min_green_sec (10.0s)
+    assert st10.pending_green_sec == pytest.approx(25.0)
+    st15 = ctrl.advance_to(15.0)
+    assert st15.signal_state == SignalLight.GREEN
+    assert st15.current_phase_id == "PHASE_S"
+    assert st15.committed_green_sec == pytest.approx(25.0)
+
+
+def test_stale_state_prevention_fallback_tiers_override_flags_and_incremental_history() -> None:
+    cfg = load_config()
+    ctrl = SignalController.from_config("I_HIST", cfg.signal_control)
+    observed_states_at_decisions = []
+
+    def _rec_with_metrics(t_val: float, current_phase: str | None) -> SchedulingDecision:
+        observed_states_at_decisions.append((t_val, current_phase))
+        return SchedulingDecision(
+            selected_phase_id="PHASE_N" if current_phase != "PHASE_N" else "PHASE_E",
+            green_duration_sec=15.0,
+            algorithm=SchedulingAlgorithm.FIXED_TIME,
+            priority_score=1.0,
+            input_metrics={
+                "PHASE_N": {"observation_status": "available", "has_demand": True, "observation_available": True},
+                "PHASE_S": {"observation_status": "confirmed_empty", "has_demand": False, "observation_available": True},
+                "PHASE_E": {"observation_status": "unavailable", "has_demand": False, "observation_available": False},
+                "PHASE_W": {"observation_status": "available", "has_demand": True, "observation_available": True},
+            },
+        )
+
+    # Jump to t=20s with advance_with_scheduler: must step boundary t=2.0, t=17.0 using up-to-date phase
+    ctrl.advance_with_scheduler(20.0, lambda st: _rec_with_metrics(st.current_timestamp_sec, st.current_phase_id))
+    assert observed_states_at_decisions[0] == (0.0, None)
+    assert observed_states_at_decisions[1] == (17.0, "PHASE_N")
+
+    # Fallback selection when PHASE_N expires with NO pending phase must prioritize demand (PHASE_W) / unavailable (PHASE_E)
+    # ahead of confirmed_empty (PHASE_S), and record controller_override=True
+    ctrl2 = SignalController(
+        "I_FB",
+        cfg.signal_control.build_phases(),
+        cfg.signal_control.timings,
+        max_transition_history=2,
+    )
+    ctrl2.advance_to(2.0, recommendation=_rec_with_metrics(2.0, None))
+    # Clear pending by only recommending PHASE_N once (so assigned green expires at t=17.0 with no pending)
+    st17 = ctrl2.advance_to(17.0)
+    assert st17.signal_state == SignalLight.YELLOW
+    assert st17.pending_phase_id == "PHASE_W"  # tier 0 (confirmed_demand) chosen over PHASE_S (confirmed_empty)!
+    assert st17.executed_decision is not None and st17.executed_decision.controller_override is True
+
+    # Bounded history retention + incremental cursor retrieval
+    ctrl2.advance_to(25.0)
+    assert ctrl2.total_transition_count >= 4
+    assert len(ctrl2.transition_history) == 2
+    ev_tail, cursor = ctrl2.get_transitions_since(last_sequence_id=ctrl2.total_transition_count - 1)
+    assert len(ev_tail) == 1
+    assert cursor == ctrl2.total_transition_count

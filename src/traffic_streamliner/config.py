@@ -192,6 +192,7 @@ class SignalControlConfig:
     phase_plan: PhasePlanType
     timings: SignalTimingsConfig
     phase_definitions: Dict[str, Dict[str, List[str]]]
+    max_transition_history: Optional[int] = 1000
 
     def build_phases(self, plan_override: Optional[PhasePlanType] = None) -> List[PhaseDefinition]:
         """Build ordered PhaseDefinition objects with explicit conflict lists."""
@@ -528,6 +529,12 @@ def load_config(config_path: Optional[Path] = None) -> AppConfig:
         tim_raw.get("wait_green_gain_sec"), "signal_control.timings.wait_green_gain_sec"
     )
     validated_phase_defs = _validate_phase_definitions(phs_raw)
+    raw_max_trans_hist = sig_raw.get("max_transition_history", 1000)
+    max_transition_history = (
+        _require_positive_int(raw_max_trans_hist, "signal_control.max_transition_history")
+        if raw_max_trans_hist is not None
+        else None
+    )
 
     # Starvation validation
     starvation_enabled = _require_bool(stv_raw.get("enabled"), "starvation.enabled")
@@ -689,6 +696,7 @@ def load_config(config_path: Optional[Path] = None) -> AppConfig:
                 wait_green_gain_sec=wait_gain,
             ),
             phase_definitions=validated_phase_defs,
+            max_transition_history=max_transition_history,
         ),
         starvation=StarvationConfig(
             enabled=starvation_enabled,

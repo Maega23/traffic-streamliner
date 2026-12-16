@@ -112,6 +112,8 @@ class TestConfigAndModels(unittest.TestCase):
             self._load_modified_yaml("fixed_green_sec: 30.0", "fixed_green_sec: 5.0")
         with self.assertRaises(ConfigError):
             self._load_modified_yaml("rr_quantum_sec: 20.0", "rr_quantum_sec: 75.0")
+        with self.assertRaises(ConfigError):
+            self._load_modified_yaml("max_transition_history: 1000", "max_transition_history: 0")
 
     def test_reject_invalid_phase_definitions(self) -> None:
         # Invalid approach 'X'
