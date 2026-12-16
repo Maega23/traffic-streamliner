@@ -268,3 +268,60 @@ def test_invalid_inputs_reset_and_full_simulation_reproducibility() -> None:
     assert [(e.timestamp_sec, e.next_state, e.next_phase_id) for e in r1.transitions] == [
         (e.timestamp_sec, e.next_state, e.next_phase_id) for e in r2.transitions
     ]
+
+
+def test_phase8_corrections_tick_invariance_exact_area_overflow_and_demand_fairness() -> None:
+    cfg = load_config()
+    trace = generate_arrival_trace(cfg, duration_sec=90.0, seed=42, scenario=ArrivalScenario.CONGESTED_NORTH)
+
+    # 1-3) All 5 schedulers (including adaptive Hybrid & Priority) MUST produce identical vehicle & controller
+    # outcomes across ticks 0.25s, 0.5s, and 2.5s under identical adaptive_decision_interval_sec=1.0!
+    for algo in SchedulingAlgorithm:
+        res_025 = SingleIntersectionSimulator(
+            cfg, algorithm=algo, duration_sec=90.0, tick_dt_sec=0.25, adaptive_decision_interval_sec=1.0, arrival_trace=trace
+        ).run()
+        res_050 = SingleIntersectionSimulator(
+            cfg, algorithm=algo, duration_sec=90.0, tick_dt_sec=0.5, adaptive_decision_interval_sec=1.0, arrival_trace=trace
+        ).run()
+        res_250 = SingleIntersectionSimulator(
+            cfg, algorithm=algo, duration_sec=90.0, tick_dt_sec=2.5, adaptive_decision_interval_sec=1.0, arrival_trace=trace
+        ).run()
+
+        for other in (res_050, res_250):
+            assert res_025.metrics.total_departures == other.metrics.total_departures
+            assert res_025.metrics.completed_avg_queued_wait_sec == pytest.approx(other.metrics.completed_avg_queued_wait_sec)
+            assert res_025.metrics.unfinished_avg_queued_wait_sec == pytest.approx(other.metrics.unfinished_avg_queued_wait_sec)
+            assert res_025.metrics.time_weighted_avg_queue_length == pytest.approx(other.metrics.time_weighted_avg_queue_length)
+            assert res_025.metrics.jains_fairness_index == pytest.approx(other.metrics.jains_fairness_index)
+            assert [(e.timestamp_sec, e.next_state, e.next_phase_id) for e in res_025.transitions] == [
+                (e.timestamp_sec, e.next_state, e.next_phase_id) for e in other.transitions
+            ]
+
+    # 4-6 & 9) Exact queue-area integration matches sum of vehicle waits, overflow separated, system time exact
+    sim_ovf = SingleIntersectionSimulator(
+        cfg,
+        algorithm=SchedulingAlgorithm.HYBRID,
+        duration_sec=90.0,
+        seed=42,
+        scenario=ArrivalScenario.OVERSATURATED,
+        max_in_lane_pcu=15.0,
+    )
+    res_ovf = sim_ovf.run()
+    sum_veh_waits = sum(v.accumulated_queued_wait_sec for v in sim_ovf.vehicles)
+    assert res_ovf.metrics.time_weighted_avg_queue_length * 90.0 == pytest.approx(sum_veh_waits, abs=1e-5)
+    assert res_ovf.metrics.time_weighted_avg_queue_length == pytest.approx(
+        res_ovf.metrics.time_weighted_avg_in_lane_queue_length + res_ovf.metrics.time_weighted_avg_overflow_queue_length
+    )
+    assert res_ovf.metrics.overflow_avg_queued_wait_sec > 0.0
+    assert any(st.overflow_count > 0 for st in res_ovf.final_snapshot.lane_states.values())
+    for v in sim_ovf.vehicles:
+        assert v.total_system_time_sec(90.0) == pytest.approx(
+            v.accumulated_queued_wait_sec + v.accumulated_service_sec, abs=1e-5
+        )
+
+    # 7) Demand-normalized Jain fairness excludes zero-arrival approaches and returns None on zero service
+    from traffic_streamliner.core.metrics import compute_demand_normalized_jains_fairness
+    # N has 10 arr / 5 dep (ratio 0.5), S has 2 arr / 1 dep (ratio 0.5), E=0, W=0 -> 1.0 across active {N, S}!
+    assert compute_demand_normalized_jains_fairness({"N": 10, "S": 2, "E": 0, "W": 0}, {"N": 5, "S": 1, "E": 0, "W": 0}) == pytest.approx(1.0)
+    assert compute_demand_normalized_jains_fairness({"N": 10, "S": 2, "E": 0, "W": 0}, {"N": 0, "S": 0, "E": 0, "W": 0}) is None
+    assert compute_demand_normalized_jains_fairness({"N": 0, "S": 0, "E": 0, "W": 0}, {"N": 0, "S": 0, "E": 0, "W": 0}) is None

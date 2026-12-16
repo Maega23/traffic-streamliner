@@ -96,6 +96,12 @@ class TestConfigAndModels(unittest.TestCase):
             self._load_modified_yaml("resize_height: 360", "resize_height: -360")
         with self.assertRaises(ConfigError):
             self._load_modified_yaml("history_window_size: 120", "history_window_size: 0")
+        for bad_interval in ("0.0", "-1.0", ".inf", "true"):
+            with self.assertRaises(ConfigError):
+                self._load_modified_yaml(
+                    "adaptive_decision_interval_sec: 1.0",
+                    f"adaptive_decision_interval_sec: {bad_interval}",
+                )
 
     def test_reject_invalid_vision_thresholds(self) -> None:
         with self.assertRaises(ConfigError):

@@ -231,20 +231,25 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
         header = (
             f"{'Scheduler':<12} | {'Arr':>4} | {'Dep':>4} | {'Rem':>4} | "
-            f"{'CompAvgW':>8} | {'CompMaxW':>8} | {'UnfAvgW':>7} | {'AllAvgW':>7} | "
-            f"{'TP(vpm)':>7} | {'AvgQ':>6} | {'PeakD':>5} | {'Fair':>6} | {'Cons'}"
+            f"{'CompAvgW':>8} | {'CompMaxW':>8} | {'UnfAvgW':>7} | {'ObsAllW':>7} | "
+            f"{'TP(vpm)':>7} | {'TWAvgQ':>6} | {'PeakD':>5} | {'FairTP':>6} | {'FairDm':>6} | {'Cons'}"
         )
         print(header)
         print("-" * len(header))
         for res in results:
             m = res.metrics
             fair_str = f"{m.jains_fairness_index:.3f}" if m.jains_fairness_index is not None else "  None"
+            dm_str = (
+                f"{m.demand_normalized_jains_fairness:.3f}"
+                if m.demand_normalized_jains_fairness is not None
+                else "  None"
+            )
             print(
                 f"{m.algorithm:<12} | {m.total_arrivals:4d} | {m.total_departures:4d} | {m.remaining_total:4d} | "
                 f"{m.completed_avg_queued_wait_sec:7.2f}s | {m.completed_max_queued_wait_sec:7.2f}s | "
                 f"{m.unfinished_avg_queued_wait_sec:6.2f}s | {m.all_vehicles_avg_queued_wait_sec:6.2f}s | "
-                f"{m.throughput_vpm:7.2f} | {m.avg_queue_length:6.2f} | {m.peak_density:5.2f} | "
-                f"{fair_str:>6} | {m.conservation_verified}"
+                f"{m.throughput_vpm:7.2f} | {m.time_weighted_avg_queue_length:6.2f} | {m.peak_density:5.2f} | "
+                f"{fair_str:>6} | {dm_str:>6} | {m.conservation_verified}"
             )
     else:
         algo = SchedulingAlgorithm(args.scheduler)

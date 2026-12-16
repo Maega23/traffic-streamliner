@@ -187,6 +187,10 @@ class DensityAnalyzer:
                     if (obs.observation_available and obs.measured_max_queued_wait_sec is not None)
                     else (obs.estimated_max_queued_wait_sec if obs.observation_available else None)
                 ),
+                overflow_count=obs.overflow_count if obs.observation_available else 0,
+                overflow_pcu=obs.overflow_pcu if obs.observation_available else 0.0,
+                overflow_avg_wait_sec=obs.overflow_avg_wait_sec if obs.observation_available else 0.0,
+                overflow_max_wait_sec=obs.overflow_max_wait_sec if obs.observation_available else 0.0,
                 lane_role=obs.lane_role,
                 scheduling_eligible=eligible,
                 observation_available=obs.observation_available,

@@ -111,6 +111,7 @@ coordination:
 
 simulation:
   tick_dt_sec: 0.5
+  adaptive_decision_interval_sec: 1.0
   saturation_flow_pcu_per_sec: 0.60
   default_arrival_rates_vpm:
     N: 16.0

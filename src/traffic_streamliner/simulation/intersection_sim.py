@@ -107,6 +107,7 @@ class SingleIntersectionSimulator:
         starvation_enabled: Optional[bool] = None,
         duration_sec: float = 180.0,
         tick_dt_sec: Optional[float] = None,
+        adaptive_decision_interval_sec: Optional[float] = None,
         seed: Optional[int] = None,
         scenario: ArrivalScenario = ArrivalScenario.CONGESTED_NORTH,
         arrival_mode: ArrivalMode = ArrivalMode.POISSON,
@@ -127,6 +128,16 @@ class SingleIntersectionSimulator:
         dt = config.simulation.tick_dt_sec if tick_dt_sec is None else float(tick_dt_sec)
         if isinstance(tick_dt_sec, bool) or not math.isfinite(dt) or dt <= 0.0:
             raise SimulationError(f"tick_dt_sec must be finite and > 0, got {tick_dt_sec!r}")
+
+        dec_interval = (
+            config.simulation.adaptive_decision_interval_sec
+            if adaptive_decision_interval_sec is None
+            else float(adaptive_decision_interval_sec)
+        )
+        if isinstance(adaptive_decision_interval_sec, bool) or not math.isfinite(dec_interval) or dec_interval <= 0.0:
+            raise SimulationError(
+                f"adaptive_decision_interval_sec must be finite and > 0, got {adaptive_decision_interval_sec!r}"
+            )
 
         cap_pcu = config.density.default_lane_capacity_pcu if lane_capacity_pcu is None else float(lane_capacity_pcu)
         if not math.isfinite(cap_pcu) or cap_pcu <= 0.0:
@@ -154,6 +165,7 @@ class SingleIntersectionSimulator:
         self._phases: Tuple[PhaseDefinition, ...] = tuple(eff_cfg.signal_control.build_phases(eff_plan))
         self._duration_sec = float(duration_sec)
         self._tick_dt_sec = dt
+        self._adaptive_decision_interval_sec = dec_interval
         self._seed = eff_cfg.system.default_seed if seed is None else int(seed)
         self._sat_flow = float(eff_cfg.simulation.saturation_flow_pcu_per_sec)
         self._cap_pcu = cap_pcu
@@ -215,7 +227,10 @@ class SingleIntersectionSimulator:
         self._per_approach_arrivals: Dict[str, int] = {a.value: 0 for a in Approach}
         self._per_approach_departures: Dict[str, int] = {a.value: 0 for a in Approach}
         self._sample_queue_lengths: List[int] = []
-        self._weighted_queue_area: float = 0.0
+        self._exact_in_lane_waiting_area: float = 0.0
+        self._exact_overflow_area: float = 0.0
+        self._exact_total_waiting_area: float = 0.0
+        self._next_adaptive_checkpoint_ts: float = self._adaptive_decision_interval_sec
         self._sample_densities: List[float] = []
         self._recommendations: List[RecommendationAuditRecord] = []
         self._last_decision: Optional[SchedulingDecision] = None
@@ -257,7 +272,10 @@ class SingleIntersectionSimulator:
         self._per_approach_arrivals = {a.value: 0 for a in Approach}
         self._per_approach_departures = {a.value: 0 for a in Approach}
         self._sample_queue_lengths.clear()
-        self._weighted_queue_area = 0.0
+        self._exact_in_lane_waiting_area = 0.0
+        self._exact_overflow_area = 0.0
+        self._exact_total_waiting_area = 0.0
+        self._next_adaptive_checkpoint_ts = self._adaptive_decision_interval_sec
         self._sample_densities.clear()
         self._recommendations.clear()
         self._last_decision = None
@@ -306,6 +324,12 @@ class SingleIntersectionSimulator:
             if v.departure_time_sec is not None and v.departure_time_sec + 1e-9 < v.arrival_time_sec:
                 raise ConservationError(
                     f"Vehicle {v.vehicle_id} departed ({v.departure_time_sec}) before arrival ({v.arrival_time_sec})"
+                )
+            sys_t = v.total_system_time_sec(self._current_ts)
+            if abs(sys_t - (v.accumulated_queued_wait_sec + v.accumulated_service_sec)) > 1e-5:
+                raise ConservationError(
+                    f"Vehicle {v.vehicle_id} time accounting mismatch: system_time={sys_t:.6f} != "
+                    f"wait({v.accumulated_queued_wait_sec:.6f}) + service({v.accumulated_service_sec:.6f})"
                 )
 
     def _inject_arrivals_up_to(self, target_ts: float) -> None:
@@ -375,7 +399,6 @@ class SingleIntersectionSimulator:
         lights = self._controller.get_state().approach_lights
         for lid in ("N", "S", "E", "W"):
             q = self._lanes[lid]
-            waiting_before = len(q.in_lane) + len(q.overflow)
 
             if lights[q.approach] == SignalLight.GREEN:
                 credit = self._sat_flow * sub_dt
@@ -391,7 +414,13 @@ class SingleIntersectionSimulator:
                     if credit + 1e-12 >= rem_pcu and dt_left > 0.0:
                         dt_srv = min(dt_left, rem_pcu / self._sat_flow)
                         t_dep = min(s1, t_cur + dt_srv)
-                        # Accumulate waiting for all vehicles behind head during [t_cur, t_dep]
+                        # Exact piecewise-constant queue areas over [t_cur, t_dep] excluding head in service
+                        in_lane_waiting_cnt = max(0, len(q.in_lane) - 1)
+                        overflow_cnt = len(q.overflow)
+                        self._exact_in_lane_waiting_area += in_lane_waiting_cnt * dt_srv
+                        self._exact_overflow_area += overflow_cnt * dt_srv
+                        self._exact_total_waiting_area += (in_lane_waiting_cnt + overflow_cnt) * dt_srv
+
                         for v in list(q.in_lane)[1:]:
                             v.accumulated_queued_wait_sec += dt_srv
                         for v in q.overflow:
@@ -413,6 +442,12 @@ class SingleIntersectionSimulator:
                         credit = max(0.0, credit - rem_pcu)
                         t_cur = t_dep
                     else:
+                        in_lane_waiting_cnt = max(0, len(q.in_lane) - 1)
+                        overflow_cnt = len(q.overflow)
+                        self._exact_in_lane_waiting_area += in_lane_waiting_cnt * dt_left
+                        self._exact_overflow_area += overflow_cnt * dt_left
+                        self._exact_total_waiting_area += (in_lane_waiting_cnt + overflow_cnt) * dt_left
+
                         head.service_progress_pcu += credit
                         head.accumulated_service_sec += dt_left
                         for v in list(q.in_lane)[1:]:
@@ -425,7 +460,13 @@ class SingleIntersectionSimulator:
                         break
                 # Unused credit during empty queue is discarded (not banked)
             else:
-                # Non-GREEN: zero service/discharge; stop-bar hold keeps partial service safely behind bar
+                # Non-GREEN: zero service/discharge; all vehicles in_lane + overflow wait full sub_dt
+                in_lane_waiting_cnt = len(q.in_lane)
+                overflow_cnt = len(q.overflow)
+                self._exact_in_lane_waiting_area += in_lane_waiting_cnt * sub_dt
+                self._exact_overflow_area += overflow_cnt * sub_dt
+                self._exact_total_waiting_area += (in_lane_waiting_cnt + overflow_cnt) * sub_dt
+
                 for v in q.in_lane:
                     if v.status == VehicleStatus.IN_SERVICE:
                         v.status = VehicleStatus.QUEUED
@@ -433,11 +474,6 @@ class SingleIntersectionSimulator:
                 for v in q.overflow:
                     v.accumulated_queued_wait_sec += sub_dt
                     v.accumulated_overflow_wait_sec += sub_dt
-
-            # Track continuous time-weighted queue area (including empty subintervals & overflow)
-            # Recompute weighted mean using end/integral over step; note waiting_before -> end average:
-            waiting_after = len(q.in_lane) + len(q.overflow)
-            self._weighted_queue_area += 0.5 * (waiting_before + waiting_after) * sub_dt
 
     def _build_lane_observations(self, ts: float) -> List[LaneObservation]:
         obs_list: List[LaneObservation] = []
@@ -461,6 +497,10 @@ class SingleIntersectionSimulator:
                 avg_sys = 0.0
                 max_sys = 0.0
 
+            ovf_waits = [v.accumulated_overflow_wait_sec for v in q.overflow]
+            ovf_avg = (sum(ovf_waits) / len(ovf_waits)) if ovf_waits else 0.0
+            ovf_max = max(ovf_waits) if ovf_waits else 0.0
+
             obs_list.append(
                 LaneObservation(
                     lane_id=lid,
@@ -480,6 +520,10 @@ class SingleIntersectionSimulator:
                     measured_avg_travel_time_sec=avg_sys,
                     measured_max_travel_time_sec=max_sys,
                     estimated_wait_sec=avg_wait,
+                    overflow_count=q.overflow_count,
+                    overflow_pcu=q.overflow_pcu,
+                    overflow_avg_wait_sec=ovf_avg,
+                    overflow_max_wait_sec=ovf_max,
                     capacity_pcu=q.capacity_pcu,
                     lane_role=LaneRole.INCOMING,
                     scheduling_eligible=True,
@@ -528,15 +572,13 @@ class SingleIntersectionSimulator:
         if self._last_density_snapshot is not None:
             self._sample_densities.append(self._last_density_snapshot.avg_density_score)
 
-    def _should_query_scheduler_now(self) -> bool:
+    def _at_mandatory_decision_boundary(self) -> bool:
         st = self._controller.get_state()
         if st.signal_state == SignalLight.ALL_RED:
-            # Wait until startup / transition ALL_RED has completed its mandatory interval before asking
             return st.pending_phase_id is None and st.remaining_state_sec <= 1e-9
-        if st.signal_state == SignalLight.YELLOW:
-            return False
-        # GREEN
-        return self._controller.needs_scheduling_decision(self._cadence)
+        if st.signal_state == SignalLight.GREEN:
+            return st.pending_phase_id is None and st.remaining_state_sec <= 1e-9
+        return False
 
     def step(
         self,
@@ -565,6 +607,12 @@ class SingleIntersectionSimulator:
             if bound_t is not None and bound_t > self._current_ts + 1e-9:
                 candidates.append(min(target_ts, bound_t))
 
+            if (
+                self._cadence == SchedulingCadence.ADAPTIVE_INTERVAL
+                and self._next_adaptive_checkpoint_ts > self._current_ts + 1e-9
+            ):
+                candidates.append(min(target_ts, self._next_adaptive_checkpoint_ts))
+
             next_ts = min(candidates)
             if next_ts <= self._current_ts + 1e-9:
                 next_ts = target_ts
@@ -592,29 +640,37 @@ class SingleIntersectionSimulator:
             ):
                 self._controller.settle_boundaries()
 
-            # 6. Build fresh snapshot & query scheduler at boundaries or cadence tick target_ts (only evaluate density/starvation once per timestamp)
+            # 6. Check decoupled adaptive decision checkpoint vs signal boundary (independent of tick_dt_sec)
             is_tick_boundary = abs(next_ts - target_ts) <= 1e-9
-            is_signal_boundary = self._should_query_scheduler_now()
-            if is_signal_boundary or (is_tick_boundary and self._cadence == SchedulingCadence.ADAPTIVE_INTERVAL):
+            is_adaptive_checkpoint = (
+                self._cadence == SchedulingCadence.ADAPTIVE_INTERVAL
+                and abs(next_ts - self._next_adaptive_checkpoint_ts) <= 1e-9
+            )
+            if is_adaptive_checkpoint:
+                while self._next_adaptive_checkpoint_ts <= next_ts + 1e-9:
+                    self._next_adaptive_checkpoint_ts += self._adaptive_decision_interval_sec
+
+            mandatory_boundary = self._at_mandatory_decision_boundary()
+            adaptive_due = is_adaptive_checkpoint and self._controller.needs_scheduling_decision(self._cadence)
+            if mandatory_boundary or adaptive_due:
                 snap = self._refresh_state_snapshot(next_ts)
-                if self._should_query_scheduler_now():
-                    ctrl_st = self._controller.get_state()
-                    rec = self._scheduler.select_phase(
-                        snap,
-                        self._phases,
-                        ctrl_st.current_phase_id,
-                        next_ts,
+                ctrl_st = self._controller.get_state()
+                rec = self._scheduler.select_phase(
+                    snap,
+                    self._phases,
+                    ctrl_st.current_phase_id,
+                    next_ts,
+                )
+                self._last_decision = rec
+                self._recommendations.append(
+                    RecommendationAuditRecord(
+                        timestamp_sec=next_ts,
+                        controller_state_at_decision=ctrl_st.signal_state,
+                        current_phase_at_decision=ctrl_st.current_phase_id,
+                        decision=rec,
                     )
-                    self._last_decision = rec
-                    self._recommendations.append(
-                        RecommendationAuditRecord(
-                            timestamp_sec=next_ts,
-                            controller_state_at_decision=ctrl_st.signal_state,
-                            current_phase_at_decision=ctrl_st.current_phase_id,
-                            decision=rec,
-                        )
-                    )
-                    self._controller.submit_recommendation(rec, timestamp_sec=next_ts)
+                )
+                self._controller.submit_recommendation(rec, timestamp_sec=next_ts)
                 ctrl_after = self._controller.settle_boundaries()
                 self._last_enriched_snapshot = replace(
                     snap,
@@ -692,6 +748,7 @@ class SingleIntersectionSimulator:
             starvation_enabled=self._base_cfg.starvation.enabled,
             elapsed_sec=self._current_ts,
             tick_dt_sec=self._tick_dt_sec,
+            adaptive_decision_interval_sec=self._adaptive_decision_interval_sec,
             all_vehicles=self._all_vehicles,
             departed_vehicles=departed,
             in_lane_count=in_lane_cnt,
@@ -699,7 +756,9 @@ class SingleIntersectionSimulator:
             per_approach_arrivals=self._per_approach_arrivals,
             per_approach_departures=self._per_approach_departures,
             sample_queue_lengths=self._sample_queue_lengths,
-            weighted_queue_area=self._weighted_queue_area,
+            exact_in_lane_waiting_area=self._exact_in_lane_waiting_area,
+            exact_overflow_area=self._exact_overflow_area,
+            exact_total_waiting_area=self._exact_total_waiting_area,
             sample_densities=self._sample_densities,
             peak_density=peak_dens,
             starvation_event_count=self._starvation.total_event_count,

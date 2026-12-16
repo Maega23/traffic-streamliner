@@ -43,3 +43,21 @@ def compute_jains_fairness_index(values: Sequence[float]) -> Optional[float]:
 
     sq_sum = sum(v * v for v in cleaned)
     return (total * total) / (n * sq_sum)
+
+
+def compute_demand_normalized_jains_fairness(
+    arrivals_by_approach: dict[str, int],
+    departures_by_approach: dict[str, int],
+) -> Optional[float]:
+    """Compute Jain's Fairness Index across per-approach service ratios (`departures / arrivals`).
+
+    Excludes approaches with zero arrivals (`arrivals == 0`) from the calculation.
+    Returns `None` if no approach had arrivals or if total meaningful service ratio is zero.
+    """
+    ratios = []
+    for app, arr in arrivals_by_approach.items():
+        if arr <= 0:
+            continue
+        dep = max(0, int(departures_by_approach.get(app, 0)))
+        ratios.append(float(dep) / float(arr))
+    return compute_jains_fairness_index(ratios)

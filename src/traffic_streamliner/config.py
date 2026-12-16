@@ -259,6 +259,7 @@ class CoordinationConfig:
 @dataclass(frozen=True)
 class SimulationConfig:
     tick_dt_sec: float
+    adaptive_decision_interval_sec: float
     saturation_flow_pcu_per_sec: float
     default_arrival_rates_vpm: Dict[str, float]
     vehicle_type_probabilities: Dict[str, float]
@@ -597,6 +598,10 @@ def load_config(config_path: Optional[Path] = None) -> AppConfig:
 
     # Simulation validation
     tick_dt = _require_positive_float(sim_raw.get("tick_dt_sec"), "simulation.tick_dt_sec")
+    adaptive_decision_interval = _require_positive_float(
+        sim_raw.get("adaptive_decision_interval_sec", 1.0),
+        "simulation.adaptive_decision_interval_sec",
+    )
     sat_flow = _require_positive_float(
         sim_raw.get("saturation_flow_pcu_per_sec"), "simulation.saturation_flow_pcu_per_sec"
     )
@@ -728,6 +733,7 @@ def load_config(config_path: Optional[Path] = None) -> AppConfig:
         ),
         simulation=SimulationConfig(
             tick_dt_sec=tick_dt,
+            adaptive_decision_interval_sec=adaptive_decision_interval,
             saturation_flow_pcu_per_sec=sat_flow,
             default_arrival_rates_vpm=arrival_rates,
             vehicle_type_probabilities=veh_probs,

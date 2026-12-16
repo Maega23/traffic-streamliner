@@ -183,6 +183,10 @@ class LaneObservation:
     measured_max_travel_time_sec: Optional[float] = None
     estimated_wait_sec: float = 0.0
     estimated_max_queued_wait_sec: Optional[float] = None
+    overflow_count: int = 0
+    overflow_pcu: float = 0.0
+    overflow_avg_wait_sec: float = 0.0
+    overflow_max_wait_sec: float = 0.0
     capacity_pcu: float = 12.0
     lane_role: LaneRole = LaneRole.INCOMING
     scheduling_eligible: bool = True
@@ -224,6 +228,10 @@ class LaneState:
     measured_max_travel_time_sec: Optional[float] = None
     estimated_max_queued_wait_sec: Optional[float] = None
     oldest_queued_wait_sec: Optional[float] = None
+    overflow_count: int = 0
+    overflow_pcu: float = 0.0
+    overflow_avg_wait_sec: float = 0.0
+    overflow_max_wait_sec: float = 0.0
     lane_role: LaneRole = LaneRole.INCOMING
     scheduling_eligible: bool = True
     observation_available: bool = True
