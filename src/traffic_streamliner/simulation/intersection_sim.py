@@ -119,6 +119,8 @@ class SingleIntersectionSimulator:
         max_in_lane_pcu: Optional[float] = 18.0,
         cadence: Optional[SchedulingCadence] = None,
         commitment_policy: GreenCommitmentPolicy = GreenCommitmentPolicy.AUTO,
+        max_transition_history: Optional[int] = None,
+        max_starvation_event_history: Optional[int] = None,
     ) -> None:
         if not intersection_id or not str(intersection_id).strip():
             raise SimulationError("intersection_id must be a non-empty string")
@@ -198,7 +200,7 @@ class SingleIntersectionSimulator:
             self._intersection_id,
             eff_cfg.starvation,
             phases=self._phases,
-            max_event_history=None,
+            max_event_history=max_starvation_event_history,
         )
         self._scheduler = create_scheduler(eff_algo, eff_cfg)
         self._controller = SignalController(
@@ -208,7 +210,7 @@ class SingleIntersectionSimulator:
             phase_plan=eff_plan,
             start_timestamp_sec=0.0,
             commitment_policy=commitment_policy,
-            max_transition_history=None,
+            max_transition_history=max_transition_history,
         )
 
         self._lanes: Dict[str, SimulatedLaneQueue] = {
@@ -238,6 +240,28 @@ class SingleIntersectionSimulator:
         self._last_enriched_snapshot: IntersectionSnapshot
 
         self.reset()
+
+    @property
+    def current_time_sec(self) -> float:
+        return self._current_ts
+
+    @property
+    def duration_sec(self) -> float:
+        return self._duration_sec
+
+    @property
+    def vehicles(self) -> List[SimulatedVehicle]:
+        return list(self._all_vehicles)
+
+    @property
+    def recommendations(self) -> List[RecommendationAuditRecord]:
+        return list(self._recommendations)
+
+    def get_transition_batch_since(self, last_sequence_id: int = 0):
+        return self._controller.get_transition_batch_since(last_sequence_id)
+
+    def get_starvation_batch_since(self, last_sequence_id: int = 0):
+        return self._starvation.get_event_batch_since(last_sequence_id)
 
     @property
     def arrival_trace(self) -> ArrivalTrace:
@@ -736,8 +760,7 @@ class SingleIntersectionSimulator:
         peaks = self._density.get_all_session_peaks()
         peak_dens = max((pk.peak_density_score for pk in peaks.values()), default=0.0)
         summary = self._starvation.get_summary()
-        transitions = self._controller.transition_history
-        override_cnt = sum(1 for ev in transitions if ev.controller_override)
+        override_cnt = self._controller.total_override_count
 
         return compute_simulation_metrics(
             intersection_id=self._intersection_id,

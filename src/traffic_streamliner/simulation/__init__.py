@@ -34,6 +34,8 @@ from traffic_streamliner.simulation.network_arrivals import (
     load_network_trace_json,
 )
 from traffic_streamliner.simulation.network_sim import (
+    CoordinationEvent,
+    IncrementalCoordinationBatch,
     MultiIntersectionSimulator,
     NetworkIntersectionMetrics,
     NetworkLaneQueue,
@@ -57,8 +59,10 @@ __all__ = [
     "ArrivalScenario",
     "ArrivalTrace",
     "ConservationError",
+    "CoordinationEvent",
     "DemandSegment",
     "DirectedLinkConfig",
+    "IncrementalCoordinationBatch",
     "IntersectionNodeConfig",
     "MultiIntersectionSimulator",
     "NetworkArrivalError",

@@ -330,6 +330,116 @@ class TestMultiIntersectionSimulator(unittest.TestCase):
         self.assertTrue(res_2p.metrics.conservation_verified)
         self.assertGreater(res_2p.metrics.final_network_exits, 0)
 
+    def test_phase9_corrections_bounded_history_counters_and_gap_detection(self) -> None:
+        from traffic_streamliner.simulation.intersection_sim import ConservationError
+
+        trace = generate_network_arrival_trace(
+            self.cfg,
+            self.topology,
+            duration_sec=140.0,
+            scenario=NetworkScenario.SPILLBACK,
+            seed=42,
+        )
+        res_full = MultiIntersectionSimulator(
+            self.cfg,
+            topology=self.topology,
+            algorithm=SchedulingAlgorithm.HYBRID,
+            duration_sec=140.0,
+            arrival_trace=trace,
+            coordination_enabled=True,
+        ).run()
+        sim_bounded = MultiIntersectionSimulator(
+            self.cfg,
+            topology=self.topology,
+            algorithm=SchedulingAlgorithm.HYBRID,
+            duration_sec=140.0,
+            arrival_trace=trace,
+            coordination_enabled=True,
+            max_transition_history=3,
+            max_starvation_event_history=2,
+            max_coordination_event_history=2,
+        )
+        res_bounded = sim_bounded.run()
+
+        # Cumulative counters MUST equal full-history run despite tight history bounds
+        self.assertEqual(res_bounded.metrics.signal_transition_count, res_full.metrics.signal_transition_count)
+        self.assertEqual(res_bounded.metrics.controller_override_count, res_full.metrics.controller_override_count)
+        self.assertEqual(
+            res_bounded.metrics.downstream_block_override_count, res_full.metrics.downstream_block_override_count
+        )
+        self.assertEqual(res_bounded.metrics.starvation_event_count, res_full.metrics.starvation_event_count)
+        self.assertEqual(res_bounded.metrics.starvation_trigger_count, res_full.metrics.starvation_trigger_count)
+        self.assertEqual(res_bounded.metrics.starvation_resolution_count, res_full.metrics.starvation_resolution_count)
+        self.assertEqual(res_bounded.metrics.unresolved_starvation_episodes, res_full.metrics.unresolved_starvation_episodes)
+        self.assertEqual(res_bounded.metrics.green_wave_recommendation_count, res_full.metrics.green_wave_recommendation_count)
+        self.assertEqual(res_bounded.metrics.realized_green_wave_admissions, res_full.metrics.realized_green_wave_admissions)
+
+        # History is strictly bounded while cursor-gap reporting flags dropped events
+        t_batch = sim_bounded.get_transition_batch_since("I1", 0)
+        self.assertLessEqual(len(t_batch.events), 3)
+        if res_bounded.metrics.intersections["I1"].transition_count > 3:
+            self.assertTrue(t_batch.truncated)
+            self.assertGreater(t_batch.dropped_count, 0)
+
+        # Conservation detector catches duplicate vehicle placement & orphan reservations explicitly
+        with self.assertRaises(ConservationError):
+            lk = sim_bounded._links["I1:W->I2:W"]
+            lk.reservations["PHANTOM-RES"] = 1.0
+            sim_bounded.verify_conservation()
+        sim_bounded._links["I1:W->I2:W"].reservations.pop("PHANTOM-RES", None)
+        sim_bounded.verify_conservation()
+
+    def test_phase9_complete_invariance_across_ticks_and_iteration_order(self) -> None:
+        raw = json.loads((PROJECT_ROOT / "configs" / "network_2x2.json").read_text(encoding="utf-8"))
+        rev_raw = dict(raw, intersections=list(reversed(raw["intersections"])), links=list(reversed(raw["links"])))
+        topo_rev = NetworkTopology.from_dict(rev_raw)
+        trace = generate_network_arrival_trace(
+            self.cfg,
+            self.topology,
+            duration_sec=140.0,
+            scenario=NetworkScenario.SPILLBACK,
+            seed=42,
+        )
+        ref = MultiIntersectionSimulator(
+            self.cfg,
+            topology=self.topology,
+            algorithm=SchedulingAlgorithm.HYBRID,
+            duration_sec=140.0,
+            tick_dt_sec=0.5,
+            arrival_trace=trace,
+            coordination_enabled=True,
+        ).run().metrics
+        rev = MultiIntersectionSimulator(
+            self.cfg,
+            topology=topo_rev,
+            algorithm=SchedulingAlgorithm.HYBRID,
+            duration_sec=140.0,
+            tick_dt_sec=0.5,
+            arrival_trace=trace,
+            coordination_enabled=True,
+        ).run().metrics
+        tick25 = MultiIntersectionSimulator(
+            self.cfg,
+            topology=self.topology,
+            algorithm=SchedulingAlgorithm.HYBRID,
+            duration_sec=140.0,
+            tick_dt_sec=2.5,
+            arrival_trace=trace,
+            coordination_enabled=True,
+        ).run().metrics
+
+        for other in (rev, tick25):
+            self.assertEqual(other.final_network_exits, ref.final_network_exits)
+            self.assertEqual(other.total_internal_transfers, ref.total_internal_transfers)
+            self.assertEqual(other.signal_transition_count, ref.signal_transition_count)
+            self.assertEqual(other.controller_override_count, ref.controller_override_count)
+            self.assertEqual(other.starvation_event_count, ref.starvation_event_count)
+            self.assertEqual(other.green_wave_recommendation_count, ref.green_wave_recommendation_count)
+            self.assertEqual(other.realized_green_wave_admissions, ref.realized_green_wave_admissions)
+            self.assertAlmostEqual(other.stop_bar_spillback_movement_seconds, ref.stop_bar_spillback_movement_seconds, places=5)
+            self.assertAlmostEqual(other.total_link_end_wait_vehicle_seconds, ref.total_link_end_wait_vehicle_seconds, places=5)
+            self.assertAlmostEqual(other.blocked_demand_vehicle_seconds, ref.blocked_demand_vehicle_seconds, places=5)
+
 
 if __name__ == "__main__":
     unittest.main()

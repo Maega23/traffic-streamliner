@@ -33,13 +33,18 @@ from traffic_streamliner.control.coordinator import (
 )
 from traffic_streamliner.control.signal_controller import (
     GreenCommitmentPolicy,
+    IncrementalTransitionBatch,
     RecommendationAuditRecord,
     SchedulingCadence,
     SignalController,
     SignalTransitionEvent,
     default_cadence_for_algorithm,
 )
-from traffic_streamliner.control.starvation import StarvationEvent, StarvationMonitor
+from traffic_streamliner.control.starvation import (
+    IncrementalEventBatch,
+    StarvationEvent,
+    StarvationMonitor,
+)
 from traffic_streamliner.core.metrics import (
     compute_demand_normalized_jains_fairness,
     compute_jains_fairness_index,
@@ -196,6 +201,8 @@ class SimulatedRoadLink:
         self.config = config
         self.vehicles: Deque[NetworkVehicle] = deque()
         self.reservations: Dict[str, float] = {}  # vehicle_id -> reserved pcu_weight
+        self.cumulative_admissions: int = 0
+        self.cumulative_removals: int = 0
 
     @property
     def link_id(self) -> str:
@@ -259,12 +266,14 @@ class SimulatedRoadLink:
         vehicle.link_eta_sec = entry_ts + self.config.transit_time_sec
         vehicle.status = NetworkVehicleStatus.IN_TRANSIT_ON_LINK
         self.vehicles.append(vehicle)
+        self.cumulative_admissions += 1
 
     def remove_vehicle(self, vehicle: NetworkVehicle) -> None:
         if self.vehicles and self.vehicles[0].vehicle_id == vehicle.vehicle_id:
             self.vehicles.popleft()
         else:
             self.vehicles.remove(vehicle)
+        self.cumulative_removals += 1
 
     def to_telemetry(
         self,
@@ -319,9 +328,20 @@ class NetworkIntersectionMetrics:
     throughput_jains_fairness: Optional[float]
     demand_normalized_jains_fairness: Optional[float]
     starvation_event_count: int
+    starvation_trigger_count: int
+    starvation_resolution_count: int
+    starvation_occlusion_count: int
+    unresolved_starvation_episodes: int
     transition_count: int
+    controller_override_count: int
     downstream_block_override_count: int
-    spillback_block_seconds: float
+    spillback_block_seconds: float  # measurement unit: movement-seconds held at GREEN stop bar
+    stop_bar_spillback_movement_seconds: float
+    downstream_blocked_movement_seconds: float
+    blocked_demand_vehicle_seconds: float
+    green_wave_recommendation_count: int
+    realized_green_wave_admissions: int
+    realized_green_wave_immediate_service_count: int
 
 
 @dataclass(frozen=True)
@@ -368,13 +388,54 @@ class NetworkSimulationMetrics:
     network_time_weighted_avg_queue_length: float
     peak_link_occupancy_ratio: float
     link_peak_occupancy_ratios: Dict[str, float]
-    spillback_block_seconds: float
+    spillback_block_seconds: float  # measurement unit: movement-seconds held at GREEN stop bar
+    stop_bar_spillback_movement_seconds: float
+    downstream_blocked_movement_seconds: float
+    blocked_demand_vehicle_seconds: float
+    total_link_end_wait_vehicle_seconds: float
+    link_end_blocked_link_seconds: float
     downstream_block_override_count: int
+    controller_override_count: int
+    signal_transition_count: int
     starvation_event_count: int
+    starvation_trigger_count: int
+    starvation_resolution_count: int
+    starvation_occlusion_count: int
+    unresolved_starvation_episodes: int
+    green_wave_recommendation_count: int
+    realized_green_wave_admissions: int
+    realized_green_wave_immediate_service_count: int
     intersections: Dict[str, NetworkIntersectionMetrics]
     conservation_verified: bool
     source_type: SourceType = SourceType.SIMULATION
     metric_precision: MetricPrecision = MetricPrecision.MEASURED
+
+
+@dataclass(frozen=True)
+class CoordinationEvent:
+    """Structured network coordination event recorded without per-tick duplication."""
+
+    sequence_id: int
+    timestamp_sec: float
+    intersection_id: str
+    event_type: str  # downstream_blockage_triggered | downstream_blockage_cleared | green_wave_recommendation | realized_green_wave_admission
+    phase_id: Optional[str] = None
+    approach: Optional[str] = None
+    link_id: Optional[str] = None
+    occupancy_ratio: Optional[float] = None
+    green_wave_bonus: Optional[float] = None
+    detail: str = ""
+
+
+@dataclass(frozen=True)
+class IncrementalCoordinationBatch:
+    """Cursor-aware coordination event batch with truncation/gap metadata."""
+
+    events: List[CoordinationEvent]
+    next_cursor: int
+    truncated: bool
+    dropped_count: int
+    earliest_retained_sequence_id: Optional[int]
 
 
 @dataclass(frozen=True)
@@ -386,6 +447,7 @@ class NetworkRunResult:
     link_states: Dict[str, LinkTelemetryInput]
     transitions: Dict[str, List[SignalTransitionEvent]]
     starvation_events: Dict[str, List[StarvationEvent]]
+    coordination_events: List[CoordinationEvent]
     recommendations: Dict[str, List[RecommendationAuditRecord]]
     arrival_trace: NetworkArrivalTrace
     vehicles: Dict[str, NetworkVehicle]
@@ -443,6 +505,9 @@ class MultiIntersectionSimulator:
         max_in_lane_pcu: Optional[float] = 18.0,
         cadence: Optional[SchedulingCadence] = None,
         commitment_policy: GreenCommitmentPolicy = GreenCommitmentPolicy.AUTO,
+        max_transition_history: Optional[int] = None,
+        max_starvation_event_history: Optional[int] = None,
+        max_coordination_event_history: Optional[int] = None,
     ) -> None:
         self._config = config
         self._topology = topology or load_network_topology()
@@ -487,6 +552,9 @@ class MultiIntersectionSimulator:
 
         self._cadence = cadence or default_cadence_for_algorithm(self._algorithm)
         self._commitment_policy = commitment_policy
+        self._max_transition_history = max_transition_history
+        self._max_starvation_event_history = max_starvation_event_history
+        self._max_coordination_event_history = max_coordination_event_history
 
         if arrival_trace is not None:
             for arr in arrival_trace.arrivals:
@@ -529,14 +597,14 @@ class MultiIntersectionSimulator:
                 phase_plan=self._phase_plan,
                 start_timestamp_sec=0.0,
                 commitment_policy=self._commitment_policy,
-                max_transition_history=None,
+                max_transition_history=self._max_transition_history,
             )
             self._densities[iid] = DensityAnalyzer(config.density)
             self._starvations[iid] = StarvationMonitor(
                 iid,
                 self._eff_starv_cfg,
                 phases=self._phases,
-                max_event_history=None,
+                max_event_history=self._max_starvation_event_history,
             )
 
         self.reset()
@@ -544,6 +612,38 @@ class MultiIntersectionSimulator:
     @property
     def current_time_sec(self) -> float:
         return self._current_ts
+
+    @property
+    def duration_sec(self) -> float:
+        return self._duration_sec
+
+    @property
+    def intersection_ids(self) -> Tuple[str, ...]:
+        return self._intersection_ids
+
+    @property
+    def vehicles(self) -> Dict[str, NetworkVehicle]:
+        return dict(self._vehicles)
+
+    @property
+    def recommendations(self) -> Dict[str, List[RecommendationAuditRecord]]:
+        return {iid: list(self._recommendations[iid]) for iid in self._intersection_ids}
+
+    def get_snapshots(self) -> Dict[str, IntersectionSnapshot]:
+        return dict(self._last_snapshots)
+
+    def get_link_states(self) -> Dict[str, LinkTelemetryInput]:
+        return {
+            lid: link.to_telemetry(
+                self._current_ts,
+                next_required_pcu=(
+                    self._lanes[(link.config.from_id, link.config.from_approach)].in_lane[0].pcu_weight
+                    if self._lanes[(link.config.from_id, link.config.from_approach)].in_lane
+                    else 0.0
+                ),
+            )
+            for lid, link in sorted(self._links.items())
+        }
 
     @property
     def arrival_trace(self) -> NetworkArrivalTrace:
@@ -587,6 +687,15 @@ class MultiIntersectionSimulator:
         self._peak_density: Dict[str, float] = {iid: 0.0 for iid in self._intersection_ids}
         self._peak_link_occupancy_ratios: Dict[str, float] = {lid: 0.0 for lid in self._links}
         self._spillback_block_seconds: Dict[str, float] = {iid: 0.0 for iid in self._intersection_ids}
+        self._downstream_blocked_movement_seconds: Dict[str, float] = {iid: 0.0 for iid in self._intersection_ids}
+        self._blocked_demand_vehicle_seconds: Dict[str, float] = {iid: 0.0 for iid in self._intersection_ids}
+        self._link_end_blocked_link_seconds: float = 0.0
+        self._green_wave_rec_count: Dict[str, int] = {iid: 0 for iid in self._intersection_ids}
+        self._realized_gw_admissions: Dict[str, int] = {iid: 0 for iid in self._intersection_ids}
+        self._realized_gw_immediate: Dict[str, int] = {iid: 0 for iid in self._intersection_ids}
+        self._coordination_blocked_phases: Dict[str, Set[str]] = {iid: set() for iid in self._intersection_ids}
+        self._coordination_event_history: Deque[CoordinationEvent] = deque(maxlen=self._max_coordination_event_history)
+        self._coordination_seq: int = 0
 
         for iid in self._intersection_ids:
             self._schedulers[iid].reset()
@@ -730,6 +839,62 @@ class MultiIntersectionSimulator:
                         out.append(self._current_ts + dt_rem)
         return out
 
+    def _emit_coordination_event(
+        self,
+        *,
+        timestamp_sec: float,
+        intersection_id: str,
+        event_type: str,
+        phase_id: Optional[str] = None,
+        approach: Optional[str] = None,
+        link_id: Optional[str] = None,
+        occupancy_ratio: Optional[float] = None,
+        green_wave_bonus: Optional[float] = None,
+        detail: str = "",
+    ) -> None:
+        self._coordination_seq += 1
+        self._coordination_event_history.append(
+            CoordinationEvent(
+                sequence_id=self._coordination_seq,
+                timestamp_sec=timestamp_sec,
+                intersection_id=intersection_id,
+                event_type=event_type,
+                phase_id=phase_id,
+                approach=approach,
+                link_id=link_id,
+                occupancy_ratio=occupancy_ratio,
+                green_wave_bonus=green_wave_bonus,
+                detail=detail,
+            )
+        )
+
+    def get_coordination_batch_since(self, last_sequence_id: int = 0) -> IncrementalCoordinationBatch:
+        retained = list(self._coordination_event_history)
+        earliest = retained[0].sequence_id if retained else None
+        truncated = False
+        dropped = 0
+        if self._coordination_seq > last_sequence_id:
+            if earliest is None:
+                truncated = True
+                dropped = self._coordination_seq - last_sequence_id
+            elif last_sequence_id + 1 < earliest:
+                truncated = True
+                dropped = earliest - (last_sequence_id + 1)
+        events = [ev for ev in retained if ev.sequence_id > last_sequence_id]
+        return IncrementalCoordinationBatch(
+            events=events,
+            next_cursor=self._coordination_seq,
+            truncated=truncated,
+            dropped_count=dropped,
+            earliest_retained_sequence_id=earliest,
+        )
+
+    def get_transition_batch_since(self, intersection_id: str, last_sequence_id: int = 0) -> IncrementalTransitionBatch:
+        return self._controllers[intersection_id].get_transition_batch_since(last_sequence_id)
+
+    def get_starvation_batch_since(self, intersection_id: str, last_sequence_id: int = 0) -> IncrementalEventBatch:
+        return self._starvations[intersection_id].get_event_batch_since(last_sequence_id)
+
     def _advance_physics_subinterval(
         self,
         s0: float,
@@ -742,14 +907,25 @@ class MultiIntersectionSimulator:
 
         # Advance intersection queues & exact piecewise waiting areas
         for iid in self._intersection_ids:
-            lights = self._controllers[iid].get_state().approach_lights
+            ctrl_st = self._controllers[iid].get_state()
+            lights = ctrl_st.approach_lights
+            blocked_phase_apps: Set[str] = set()
+            for p in self._phases:
+                if p.phase_id in ctrl_st.blocked_phases:
+                    blocked_phase_apps.update(p.approaches)
             for app in ("N", "S", "E", "W"):
                 q = self._lanes[(iid, app)]
+                stop_bar_blocked = (iid, app) in spillback_blocked_lanes
+                phase_ds_blocked = app in blocked_phase_apps
+                if stop_bar_blocked:
+                    self._spillback_block_seconds[iid] += sub_dt
+                if stop_bar_blocked or phase_ds_blocked:
+                    self._downstream_blocked_movement_seconds[iid] += sub_dt
+                    if q.waiting_count > 0:
+                        self._blocked_demand_vehicle_seconds[iid] += q.waiting_count * sub_dt
                 if not q.in_lane and not q.overflow:
                     continue
                 is_green = lights.get(app) == SignalLight.GREEN
-                if (iid, app) in spillback_blocked_lanes:
-                    self._spillback_block_seconds[iid] += sub_dt
 
                 if is_green and q.in_lane and q.in_lane[0].status == NetworkVehicleStatus.IN_SERVICE:
                     head = q.in_lane[0]
@@ -787,6 +963,7 @@ class MultiIntersectionSimulator:
 
         # Advance connecting link vehicles (transit vs downstream waiting at link end)
         for link in self._links.values():
+            link_has_end_wait = False
             for v in link.vehicles:
                 eta = v.link_eta_sec if v.link_eta_sec is not None else s0
                 if eta >= s1 - 1e-12:
@@ -796,6 +973,7 @@ class MultiIntersectionSimulator:
                     v.link_end_wait_sec += sub_dt
                     v.total_network_wait_sec += sub_dt
                     self._exact_link_end_wait_area += sub_dt
+                    link_has_end_wait = True
                 else:
                     t_tr = eta - s0
                     t_wt = s1 - eta
@@ -804,6 +982,9 @@ class MultiIntersectionSimulator:
                     v.link_end_wait_sec += t_wt
                     v.total_network_wait_sec += t_wt
                     self._exact_link_end_wait_area += t_wt
+                    link_has_end_wait = True
+            if link_has_end_wait:
+                self._link_end_blocked_link_seconds += sub_dt
 
     def _spill_overflow_into_lane(self, q: NetworkLaneQueue) -> None:
         while q.overflow and q.can_admit_in_lane(q.overflow[0].pcu_weight):
@@ -894,6 +1075,8 @@ class MultiIntersectionSimulator:
                 if q.can_admit_in_lane(veh.pcu_weight) and (
                     not src_link.vehicles or src_link.vehicles[0].vehicle_id == veh.vehicle_id
                 ):
+                    dst_light = self._controllers[dst_iid].get_state().approach_lights.get(dst_app)
+                    was_empty_lane = len(q.in_lane) == 0
                     src_link.remove_vehicle(veh)
                     veh.current_hop_idx += 1
                     veh.current_intersection_id = dst_iid
@@ -907,6 +1090,10 @@ class MultiIntersectionSimulator:
                     veh.status = NetworkVehicleStatus.QUEUED
                     q.cumulative_internal_arrivals += 1
                     q.in_lane.append(veh)
+                    if dst_light == SignalLight.GREEN:
+                        self._realized_gw_admissions[dst_iid] += 1
+                        if was_empty_lane:
+                            self._realized_gw_immediate[dst_iid] += 1
                     link_changed = True
                 else:
                     veh.status = NetworkVehicleStatus.WAITING_AT_LINK_END
@@ -926,26 +1113,88 @@ class MultiIntersectionSimulator:
         return link_changed
 
     def verify_conservation(self) -> None:
-        """Enforce strict global conservation, no phantom exits, and exact vehicle time accounting."""
-        total_created = len(self._vehicles)
-        at_intersections = sum(q.waiting_count for q in self._lanes.values())
-        on_links = sum(len(link.vehicles) for link in self._links.values())
-        exited = len(self._exited_vehicles)
-        if total_created != at_intersections + on_links + exited:
-            raise ConservationError(
-                f"Global conservation violated at t={self._current_ts:.4f}s: "
-                f"created={total_created} != intersections={at_intersections} + links={on_links} + exited={exited}"
-            )
+        """Enforce exclusive single-location membership, per-link & lane conservation, reservations, and exact time accounting."""
+        seen_locations: Dict[str, str] = {}
 
-        # Verify each lane's internal arrival - departure balance
+        def _claim(vid: str, loc: str) -> None:
+            if vid in seen_locations:
+                raise ConservationError(
+                    f"Duplicate physical vehicle membership for {vid}: "
+                    f"{seen_locations[vid]} and {loc} at t={self._current_ts:.4f}s"
+                )
+            seen_locations[vid] = loc
+
+        # 1. Intersection lanes & overflows
         for (iid, app), q in self._lanes.items():
+            for idx, v in enumerate(q.in_lane):
+                _claim(v.vehicle_id, f"in_lane:{iid}:{app}")
+                if v.status not in {NetworkVehicleStatus.QUEUED, NetworkVehicleStatus.IN_SERVICE}:
+                    raise ConservationError(f"Vehicle {v.vehicle_id} in {iid}:{app} has invalid status {v.status}")
+                if v.status == NetworkVehicleStatus.IN_SERVICE and idx != 0:
+                    raise ConservationError(f"Non-head vehicle {v.vehicle_id} marked IN_SERVICE in {iid}:{app}")
+            for v in q.overflow:
+                _claim(v.vehicle_id, f"overflow:{iid}:{app}")
+                if v.status != NetworkVehicleStatus.OVERFLOW_UPSTREAM:
+                    raise ConservationError(f"Overflow vehicle {v.vehicle_id} has invalid status {v.status}")
             if q.cumulative_arrivals != q.cumulative_departures + q.waiting_count:
                 raise ConservationError(
                     f"Lane ({iid}:{app}) conservation violated: arr={q.cumulative_arrivals} "
                     f"!= dep={q.cumulative_departures} + waiting={q.waiting_count}"
                 )
 
-        # Verify exact vehicle time identity for every vehicle
+        # 2. Per-link conservation, FIFO ETA ordering, capacity & reservation ownership
+        reserved_vids_global: Dict[str, str] = {}
+        for lid, link in self._links.items():
+            if link.cumulative_admissions != link.cumulative_removals + len(link.vehicles):
+                raise ConservationError(
+                    f"Link '{lid}' conservation violated: adm={link.cumulative_admissions} "
+                    f"!= rem={link.cumulative_removals} + on_link={len(link.vehicles)}"
+                )
+            prev_eta = -1.0
+            for v in link.vehicles:
+                _claim(v.vehicle_id, f"link:{lid}")
+                if v.status not in {NetworkVehicleStatus.IN_TRANSIT_ON_LINK, NetworkVehicleStatus.WAITING_AT_LINK_END}:
+                    raise ConservationError(f"Link vehicle {v.vehicle_id} on {lid} has invalid status {v.status}")
+                eta = v.link_eta_sec if v.link_eta_sec is not None else 0.0
+                if eta + 1e-9 < prev_eta:
+                    raise ConservationError(f"FIFO ETA inversion on link '{lid}': {eta:.4f} < {prev_eta:.4f}")
+                prev_eta = eta
+            for r_vid, r_pcu in link.reservations.items():
+                if r_vid in reserved_vids_global:
+                    raise ConservationError(
+                        f"Duplicate reservation for {r_vid} on links {reserved_vids_global[r_vid]} and {lid}"
+                    )
+                reserved_vids_global[r_vid] = lid
+                src_q = self._lanes[(link.config.from_id, link.config.from_approach)]
+                if (
+                    not src_q.in_lane
+                    or src_q.in_lane[0].vehicle_id != r_vid
+                    or src_q.in_lane[0].status != NetworkVehicleStatus.IN_SERVICE
+                    or abs(src_q.in_lane[0].pcu_weight - r_pcu) > 1e-6
+                ):
+                    raise ConservationError(
+                        f"Orphan or mismatched reservation for {r_vid} ({r_pcu} PCU) on link '{lid}'"
+                    )
+            if link.occupied_pcu + link.reserved_pcu > link.capacity_pcu + 1e-9:
+                raise ConservationError(
+                    f"Link '{lid}' capacity exceeded: occ={link.occupied_pcu:.4f} + "
+                    f"res={link.reserved_pcu:.4f} > cap={link.capacity_pcu:.4f}"
+                )
+
+        # 3. Exited vehicles
+        for v in self._exited_vehicles:
+            _claim(v.vehicle_id, "exited")
+            if v.status != NetworkVehicleStatus.NETWORK_EXITED:
+                raise ConservationError(f"Exited vehicle {v.vehicle_id} has invalid status {v.status}")
+
+        # 4. Exact bijection with all created vehicles & exact per-vehicle time accounting
+        if set(seen_locations.keys()) != set(self._vehicles.keys()):
+            missing = set(self._vehicles.keys()) - set(seen_locations.keys())
+            extra = set(seen_locations.keys()) - set(self._vehicles.keys())
+            raise ConservationError(
+                f"Vehicle set mismatch at t={self._current_ts:.4f}s: missing={missing}, extra={extra}"
+            )
+
         for v in self._vehicles.values():
             elapsed = v.total_system_time_sec(self._current_ts)
             accounted = v.total_network_wait_sec + v.total_transit_sec + v.accumulated_service_sec
@@ -1082,8 +1331,29 @@ class MultiIntersectionSimulator:
                     external_blocked_phases=ext_blocked,
                 )
                 eff_snap = coord_res.enriched_snapshot
+                # Track meaningful coordination phase blockage transitions without per-tick duplication
+                new_blocked = set(coord_res.blocked_phases)
+                old_blocked = self._coordination_blocked_phases[iid]
+                if new_blocked != old_blocked:
+                    for added_ph in sorted(new_blocked - old_blocked):
+                        self._emit_coordination_event(
+                            timestamp_sec=ts,
+                            intersection_id=iid,
+                            event_type="downstream_blockage_triggered",
+                            phase_id=added_ph,
+                            detail=f"phase_{added_ph}_blocked_by_downstream_capacity",
+                        )
+                    for cleared_ph in sorted(old_blocked - new_blocked):
+                        self._emit_coordination_event(
+                            timestamp_sec=ts,
+                            intersection_id=iid,
+                            event_type="downstream_blockage_cleared",
+                            phase_id=cleared_ph,
+                            detail=f"phase_{cleared_ph}_downstream_blockage_cleared",
+                        )
+                    self._coordination_blocked_phases[iid] = new_blocked
                 # Update controller's effective blocked phases cleanly at synchronization points
-                self._controllers[iid].set_blocked_phases(set(coord_res.blocked_phases))
+                self._controllers[iid].set_blocked_phases(new_blocked)
             else:
                 eff_snap = replace(raw_snaps[iid], blocked_phases=tuple(sorted(ext_blocked)))
 
@@ -1206,6 +1476,33 @@ class MultiIntersectionSimulator:
                         next_ts,
                     )
                     self._last_decisions[iid] = rec
+                    if (
+                        self._coordination_enabled
+                        and self._green_wave_enabled
+                        and rec.algorithm == SchedulingAlgorithm.HYBRID
+                    ):
+                        sel_apps = next(
+                            (p.approaches for p in self._phases if p.phase_id == rec.selected_phase_id),
+                            (),
+                        )
+                        max_gw = max(
+                            (
+                                snaps[iid].lane_states[a].green_wave_bonus
+                                for a in sel_apps
+                                if a in snaps[iid].lane_states
+                            ),
+                            default=0.0,
+                        )
+                        if max_gw > 1e-9:
+                            self._green_wave_rec_count[iid] += 1
+                            self._emit_coordination_event(
+                                timestamp_sec=next_ts,
+                                intersection_id=iid,
+                                event_type="green_wave_recommendation",
+                                phase_id=rec.selected_phase_id,
+                                green_wave_bonus=max_gw,
+                                detail=f"hybrid_selected_{rec.selected_phase_id}_gw={max_gw:.4f}",
+                            )
                     self._recommendations[iid].append(
                         RecommendationAuditRecord(
                             timestamp_sec=next_ts,
@@ -1273,6 +1570,7 @@ class MultiIntersectionSimulator:
             link_states=final_links,
             transitions={iid: self._controllers[iid].transition_history for iid in self._intersection_ids},
             starvation_events={iid: self._starvations[iid].event_history for iid in self._intersection_ids},
+            coordination_events=list(self._coordination_event_history),
             recommendations={iid: list(self._recommendations[iid]) for iid in self._intersection_ids},
             arrival_trace=self._arrival_trace,
             vehicles=dict(self._vehicles),
@@ -1291,8 +1589,19 @@ class MultiIntersectionSimulator:
         total_in_lanes = 0
         total_overflow = 0
         total_block_overrides = 0
+        total_overrides = 0
+        total_transitions = 0
         total_starv = 0
+        total_starv_triggers = 0
+        total_starv_resolutions = 0
+        total_starv_occlusions = 0
+        total_unresolved_starv = 0
         total_spill_sec = 0.0
+        total_ds_blocked_mv_sec = 0.0
+        total_blocked_demand_sec = 0.0
+        total_gw_recs = 0
+        total_realized_gw = 0
+        total_realized_gw_imm = 0
         sum_tw_q = 0.0
 
         for iid in self._intersection_ids:
@@ -1317,15 +1626,22 @@ class MultiIntersectionSimulator:
             tw_ovf = self._exact_overflow_area[iid] / dur
             tw_tot = self._exact_total_waiting_area[iid] / dur
 
-            transitions = self._controllers[iid].transition_history
-            blk_ovr = sum(
-                1
-                for ev in transitions
-                if ev.controller_override
-                and ("blocked" in ev.transition_reason or "blocked" in ev.override_reason)
-            )
-            starv_cnt = len(self._starvations[iid].event_history)
+            ctrl = self._controllers[iid]
+            mon = self._starvations[iid]
+            trans_cnt = ctrl.total_transition_count
+            ovr_cnt = ctrl.total_override_count
+            blk_ovr = ctrl.total_blockage_override_count
+            starv_cnt = mon.total_event_count
+            starv_trig = mon.total_trigger_count
+            starv_res = mon.total_resolution_count
+            starv_occ = mon.total_occlusion_count
+            starv_unres = mon.unresolved_episode_count
             spill_s = self._spillback_block_seconds[iid]
+            ds_blk_mv_s = self._downstream_blocked_movement_seconds[iid]
+            blk_dem_s = self._blocked_demand_vehicle_seconds[iid]
+            gw_recs = self._green_wave_rec_count[iid]
+            real_gw = self._realized_gw_admissions[iid]
+            real_gw_imm = self._realized_gw_immediate[iid]
 
             intersection_metrics[iid] = NetworkIntersectionMetrics(
                 intersection_id=iid,
@@ -1347,9 +1663,20 @@ class MultiIntersectionSimulator:
                 throughput_jains_fairness=tp_fair,
                 demand_normalized_jains_fairness=dm_fair,
                 starvation_event_count=starv_cnt,
-                transition_count=len(transitions),
+                starvation_trigger_count=starv_trig,
+                starvation_resolution_count=starv_res,
+                starvation_occlusion_count=starv_occ,
+                unresolved_starvation_episodes=starv_unres,
+                transition_count=trans_cnt,
+                controller_override_count=ovr_cnt,
                 downstream_block_override_count=blk_ovr,
                 spillback_block_seconds=spill_s,
+                stop_bar_spillback_movement_seconds=spill_s,
+                downstream_blocked_movement_seconds=ds_blk_mv_s,
+                blocked_demand_vehicle_seconds=blk_dem_s,
+                green_wave_recommendation_count=gw_recs,
+                realized_green_wave_admissions=real_gw,
+                realized_green_wave_immediate_service_count=real_gw_imm,
             )
 
             total_ext_arr += ext_a
@@ -1360,8 +1687,19 @@ class MultiIntersectionSimulator:
             total_in_lanes += in_cnt
             total_overflow += ovf_cnt
             total_block_overrides += blk_ovr
+            total_overrides += ovr_cnt
+            total_transitions += trans_cnt
             total_starv += starv_cnt
+            total_starv_triggers += starv_trig
+            total_starv_resolutions += starv_res
+            total_starv_occlusions += starv_occ
+            total_unresolved_starv += starv_unres
             total_spill_sec += spill_s
+            total_ds_blocked_mv_sec += ds_blk_mv_s
+            total_blocked_demand_sec += blk_dem_s
+            total_gw_recs += gw_recs
+            total_realized_gw += real_gw
+            total_realized_gw_imm += real_gw_imm
             sum_tw_q += tw_tot
 
         in_transit_cnt = sum(
@@ -1427,8 +1765,22 @@ class MultiIntersectionSimulator:
             peak_link_occupancy_ratio=max(self._peak_link_occupancy_ratios.values()) if self._peak_link_occupancy_ratios else 0.0,
             link_peak_occupancy_ratios=dict(self._peak_link_occupancy_ratios),
             spillback_block_seconds=total_spill_sec,
+            stop_bar_spillback_movement_seconds=total_spill_sec,
+            downstream_blocked_movement_seconds=total_ds_blocked_mv_sec,
+            blocked_demand_vehicle_seconds=total_blocked_demand_sec,
+            total_link_end_wait_vehicle_seconds=sum(all_link_end),
+            link_end_blocked_link_seconds=self._link_end_blocked_link_seconds,
             downstream_block_override_count=total_block_overrides,
+            controller_override_count=total_overrides,
+            signal_transition_count=total_transitions,
             starvation_event_count=total_starv,
+            starvation_trigger_count=total_starv_triggers,
+            starvation_resolution_count=total_starv_resolutions,
+            starvation_occlusion_count=total_starv_occlusions,
+            unresolved_starvation_episodes=total_unresolved_starv,
+            green_wave_recommendation_count=total_gw_recs,
+            realized_green_wave_admissions=total_realized_gw,
+            realized_green_wave_immediate_service_count=total_realized_gw_imm,
             intersections=intersection_metrics,
             conservation_verified=True,
         )

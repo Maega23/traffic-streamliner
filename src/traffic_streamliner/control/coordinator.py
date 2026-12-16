@@ -187,7 +187,11 @@ class NetworkCoordinator:
           head-of-line by a full outbound link, `physically_blocked` is flagged.
         - `blocked_phases` excludes a phase ONLY when ALL active/relevant member movements are blocked
           (distinguishing `PARTIALLY_BLOCKED` in 2_phase from `FULLY_BLOCKED`).
-        - Adaptive `downstream_occupancy` and `green_wave_bonus` are populated ONLY when enabled.
+        - Note on `green_wave_only` (`spillback_aware=False, green_wave_enabled=True`): physical
+          receiving-capacity constraints at stop bars still apply, and `green_wave_bonus` still
+          includes local downstream damping `raw_gw * (1 - backpressure_score)` when outbound link
+          telemetry is provided, while `downstream_occupancy` scheduling penalties/phase-blocking remain off.
+        - Does not guarantee uninterrupted platoon progression across multiple intersections.
         """
         neighbors = neighbor_snapshots or {}
         out_links = outbound_links or {}

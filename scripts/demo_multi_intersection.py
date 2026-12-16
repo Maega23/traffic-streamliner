@@ -47,7 +47,9 @@ def _print_row(label: str, res: NetworkRunResult) -> None:
         f"{link_end:6d} | {m.network_exit_throughput_vpm:6.2f} | "
         f"{_fmt_opt(m.completed_avg_network_wait_sec):>8s} | {m.observed_all_avg_network_wait_sec:6.2f}s | "
         f"{_fmt_opt(m.completed_avg_travel_time_sec):>9s} | {m.peak_link_occupancy_ratio:6.2f} | "
-        f"{m.spillback_block_seconds:6.1f}s | {m.downstream_block_override_count:3d} | {str(m.conservation_verified):>4s}"
+        f"{m.stop_bar_spillback_movement_seconds:6.1f}s | {m.total_link_end_wait_vehicle_seconds:7.1f}s | "
+        f"{m.downstream_block_override_count:3d} | {m.green_wave_recommendation_count:3d}/{m.realized_green_wave_admissions:<3d} | "
+        f"{str(m.conservation_verified):>4s}"
     )
 
 
@@ -55,7 +57,7 @@ def _table_header() -> str:
     return (
         f"{'Configuration':24s} | {'ExtA':>4s} | {'IntDep':>6s} | {'IntXfer':>7s} | {'NetExit':>7s} | "
         f"{'Trnst':>5s} | {'LnkEnd':>6s} | {'ExitTP':>6s} | {'CompAvgW':>8s} | {'ObsAllW':>7s} | "
-        f"{'CompAvgTT':>9s} | {'PkLnkR':>6s} | {'SpillS':>7s} | {'Blk':>3s} | {'Cons':>4s}"
+        f"{'CompAvgTT':>9s} | {'PkLnkR':>6s} | {'SbMvS':>7s} | {'LnkEndVS':>8s} | {'Blk':>3s} | {'GW(R/A)':>7s} | {'Cons':>4s}"
     )
 
 

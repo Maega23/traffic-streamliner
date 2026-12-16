@@ -154,6 +154,10 @@ class StarvationSummary:
     unknown_observation_lanes: Tuple[str, ...]
     max_wait_observed_sec: Optional[float]
     total_events_recorded: int
+    total_triggers: int = 0
+    total_resolutions: int = 0
+    total_occlusions: int = 0
+    unresolved_episodes: int = 0
 
 
 @dataclass(frozen=True)
@@ -264,6 +268,12 @@ class StarvationMonitor:
         self._latest_statuses: Dict[str, LaneStarvationStatus] = {}
         self._event_history: Deque[StarvationEvent] = deque(maxlen=max_event_history)
         self._event_seq: int = 0
+        self._trigger_count: int = 0
+        self._resolution_count: int = 0
+        self._occlusion_count: int = 0
+        self._resume_count: int = 0
+        self._blocked_event_count: int = 0
+        self._unblocked_event_count: int = 0
 
     @staticmethod
     def _validate_config(cfg: StarvationConfig) -> None:
@@ -343,6 +353,34 @@ class StarvationMonitor:
     def total_event_count(self) -> int:
         return self._event_seq
 
+    @property
+    def total_trigger_count(self) -> int:
+        return self._trigger_count
+
+    @property
+    def total_resolution_count(self) -> int:
+        return self._resolution_count
+
+    @property
+    def total_occlusion_count(self) -> int:
+        return self._occlusion_count
+
+    @property
+    def total_resume_count(self) -> int:
+        return self._resume_count
+
+    @property
+    def total_blocked_event_count(self) -> int:
+        return self._blocked_event_count
+
+    @property
+    def total_unblocked_event_count(self) -> int:
+        return self._unblocked_event_count
+
+    @property
+    def unresolved_episode_count(self) -> int:
+        return sum(1 for mem in self._episodes.values() if mem.active_episode)
+
     def get_event_batch_since(self, last_sequence_id: int = 0) -> IncrementalEventBatch:
         """Return events with `sequence_id > last_sequence_id` and explicit truncation/gap info."""
         if isinstance(last_sequence_id, bool) or not isinstance(last_sequence_id, int) or last_sequence_id < 0:
@@ -392,6 +430,12 @@ class StarvationMonitor:
         self._latest_statuses.clear()
         self._event_history.clear()
         self._event_seq = 0
+        self._trigger_count = 0
+        self._resolution_count = 0
+        self._occlusion_count = 0
+        self._resume_count = 0
+        self._blocked_event_count = 0
+        self._unblocked_event_count = 0
 
     def _emit_event(
         self,
@@ -400,6 +444,18 @@ class StarvationMonitor:
         out_events: List[StarvationEvent],
     ) -> None:
         self._event_seq += 1
+        if event_type == StarvationEventType.STARVATION_TRIGGERED:
+            self._trigger_count += 1
+        elif event_type == StarvationEventType.STARVATION_RESOLVED:
+            self._resolution_count += 1
+        elif event_type == StarvationEventType.STARVATION_OCCLUDED:
+            self._occlusion_count += 1
+        elif event_type == StarvationEventType.STARVATION_RESUMED:
+            self._resume_count += 1
+        elif event_type == StarvationEventType.STARVATION_BLOCKED:
+            self._blocked_event_count += 1
+        elif event_type == StarvationEventType.STARVATION_UNBLOCKED:
+            self._unblocked_event_count += 1
         ev = StarvationEvent(
             sequence_id=self._event_seq,
             event_type=event_type,
@@ -1053,4 +1109,8 @@ class StarvationMonitor:
             unknown_observation_lanes=unknown,
             max_wait_observed_sec=max(waits) if waits else None,
             total_events_recorded=self._event_seq,
+            total_triggers=self._trigger_count,
+            total_resolutions=self._resolution_count,
+            total_occlusions=self._occlusion_count,
+            unresolved_episodes=self.unresolved_episode_count,
         )

@@ -299,6 +299,8 @@ class SignalController:
         self._transition_reason: str = "safe_startup_all_red"
         self._transition_history: Deque[SignalTransitionEvent] = deque(maxlen=self._max_transition_history)
         self._transition_seq: int = 0
+        self._override_count: int = 0
+        self._blockage_override_count: int = 0
         self._last_green_phase_id: Optional[str] = None
 
         self._assert_conflict_invariant()
@@ -342,6 +344,14 @@ class SignalController:
     @property
     def total_transition_count(self) -> int:
         return self._transition_seq
+
+    @property
+    def total_override_count(self) -> int:
+        return self._override_count
+
+    @property
+    def total_blockage_override_count(self) -> int:
+        return self._blockage_override_count
 
     def get_transition_batch_since(self, last_sequence_id: int = 0) -> IncrementalTransitionBatch:
         """Return transitions with `sequence_id > last_sequence_id` and explicit truncation/gap info."""
@@ -418,6 +428,8 @@ class SignalController:
         self._transition_reason = "controller_reset_all_red"
         self._transition_history.clear()
         self._transition_seq = 0
+        self._override_count = 0
+        self._blockage_override_count = 0
         self._last_green_phase_id = None
 
         self._assert_conflict_invariant()
@@ -908,6 +920,10 @@ class SignalController:
         override_reason: str = "",
     ) -> None:
         self._transition_seq += 1
+        if override:
+            self._override_count += 1
+            if "blocked" in reason or "blocked" in override_reason:
+                self._blockage_override_count += 1
         self._transition_history.append(
             SignalTransitionEvent(
                 sequence_id=self._transition_seq,
