@@ -19,7 +19,8 @@ if str(SRC_DIR) not in sys.path:
 from traffic_streamliner.config import AppConfig, load_config
 from traffic_streamliner.storage.database import DatabaseManager
 from traffic_streamliner.storage.repositories import TrafficRepository
-from traffic_streamliner.web.routes import api_v1, register_error_handlers
+from traffic_streamliner.web import routes as web_routes
+from traffic_streamliner.web.routes import api_v1, register_error_handlers, ui_bp
 from traffic_streamliner.web.session_manager import SimulationSessionManager
 from traffic_streamliner.web.validation import BackendLimits
 
@@ -55,17 +56,25 @@ def create_app(
         step_sleep_sec=step_sleep_sec,
     )
 
-    app = Flask(__name__)
+    web_pkg_dir = Path(web_routes.__file__).resolve().parent
+    app = Flask(
+        __name__,
+        template_folder=str(web_pkg_dir / "templates"),
+        static_folder=str(web_pkg_dir / "static"),
+        static_url_path="/static",
+    )
     app.config["TESTING"] = bool(testing)
     app.config["DEBUG"] = bool(dev_mode)
     app.config["MAX_CONTENT_LENGTH"] = eff_limits.max_request_bytes
     app.config["JSON_SORT_KEYS"] = False
 
+    app.extensions["project_root"] = PROJECT_ROOT
     app.extensions["app_config"] = app_config
     app.extensions["db_manager"] = db_manager
     app.extensions["repository"] = repository
     app.extensions["session_manager"] = session_manager
 
+    app.register_blueprint(ui_bp)
     app.register_blueprint(api_v1)
     register_error_handlers(app)
     atexit.register(session_manager.shutdown)

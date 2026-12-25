@@ -454,28 +454,65 @@ class SimulationSessionManager:
         with self._manager_lock:
             return self._sessions.get(run_id)
 
+    def _collect_queued_vehicle_types(self, session: SimulationSession) -> Dict[str, Dict[str, Dict[str, int]]]:
+        """Collect read-only active queued/overflow vehicle type counts without mutating simulation state."""
+        sim = session.simulator
+        counts: Dict[str, Dict[str, Dict[str, int]]] = {}
+        if sim is None:
+            return counts
+        if session.run_type == "single_intersection":
+            for v in sim.vehicles:
+                if v.status.value in {"queued", "overflow_upstream", "in_service"}:
+                    lane_map = counts.setdefault(v.intersection_id, {}).setdefault(v.lane_id, {})
+                    vt = v.vehicle_type.value
+                    lane_map[vt] = lane_map.get(vt, 0) + 1
+            return counts
+        for v in sim.vehicles.values():
+            if v.status.value in {"queued", "overflow_upstream", "in_service"} and v.current_intersection_id:
+                app = v.route[v.hops_completed][1] if v.hops_completed < len(v.route) else None
+                if app:
+                    lane_map = counts.setdefault(v.current_intersection_id, {}).setdefault(app, {})
+                    vt = v.vehicle_type.value
+                    lane_map[vt] = lane_map.get(vt, 0) + 1
+        return counts
+
     def _build_snapshot_payload(self, session: SimulationSession) -> Dict[str, Any]:
         sim = session.simulator
+        vt_counts = self._collect_queued_vehicle_types(session)
         if session.run_type == "single_intersection":
+            sn_dict = serialize_snapshot(sim.get_snapshot())
+            for lid, lane_d in sn_dict.get("lanes", {}).items():
+                lane_d["queued_vehicle_types"] = vt_counts.get("I1", {}).get(lid, {})
+            met_payload = single_metrics_to_db_payload(sim.get_metrics())
             return {
                 "run_id": session.run_id,
                 "run_type": session.run_type,
                 "status": session.status.value,
                 "current_sim_time_sec": round(sim.current_time_sec, 6),
                 "duration_sec": sim.duration_sec,
-                "intersections": {"I1": serialize_snapshot(sim.get_snapshot())},
+                "intersections": {"I1": sn_dict},
                 "links": {},
+                "live_summary": met_payload["summary"],
             }
+        intersections_dict = {}
+        for iid, sn in sim.get_snapshots().items():
+            sn_dict = serialize_snapshot(sn)
+            for lid, lane_d in sn_dict.get("lanes", {}).items():
+                lane_d["queued_vehicle_types"] = vt_counts.get(iid, {}).get(lid, {})
+            intersections_dict[iid] = sn_dict
+        met_payload = network_metrics_to_db_payload(sim.get_metrics())
         return {
             "run_id": session.run_id,
             "run_type": session.run_type,
             "status": session.status.value,
             "current_sim_time_sec": round(sim.current_time_sec, 6),
             "duration_sec": sim.duration_sec,
-            "intersections": {iid: serialize_snapshot(sn) for iid, sn in sim.get_snapshots().items()},
+            "intersections": intersections_dict,
             "links": {
                 lid: serialize_link_telemetry(lk) for lid, lk in sim.get_link_states().items()
             },
+            "live_summary": met_payload["summary"],
+            "per_intersection": met_payload["per_intersection"],
         }
 
     def _pending_buffer_pressure(self, session: SimulationSession) -> bool:

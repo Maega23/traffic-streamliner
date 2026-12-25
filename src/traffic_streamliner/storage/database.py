@@ -98,6 +98,13 @@ class DatabaseManager:
             conn = self._open_connection()
             try:
                 conn.execute("BEGIN IMMEDIATE;")
+                existing_ver = get_schema_version(conn)
+                if existing_ver is not None and (
+                    existing_ver < 1 or existing_ver > CURRENT_SCHEMA_VERSION
+                ):
+                    raise SchemaMigrationError(
+                        f"Database schema version {existing_ver} is unsupported (expected 1..{CURRENT_SCHEMA_VERSION})"
+                    )
                 for stmt in schema_sql.split(";"):
                     lines = [ln for ln in stmt.splitlines() if not ln.strip().startswith("--")]
                     clean = "\n".join(lines).strip()

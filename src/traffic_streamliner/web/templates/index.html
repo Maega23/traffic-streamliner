@@ -1,0 +1,842 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Traffic Streamliner — Adaptive Traffic Control Center</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to dashboard content</a>
+
+  <div class="app-shell">
+    <!-- Left Control Center Navigation -->
+    <aside class="sidebar" id="sidebar-nav" aria-label="Primary Navigation">
+      <div class="brand-block">
+        <div class="brand-mark" aria-hidden="true">TS</div>
+        <div>
+          <h1 class="brand-title">Traffic Streamliner</h1>
+          <p class="brand-subtitle">Adaptive Signal &amp; Flow Prototype</p>
+        </div>
+        <button type="button" class="icon-btn mobile-only" id="btn-close-nav" aria-label="Close navigation menu">&times;</button>
+      </div>
+
+      <nav class="nav-list" role="tablist" aria-label="Dashboard Sections">
+        <button type="button" class="nav-item active" role="tab" aria-selected="true" data-section="overview" id="nav-overview">
+          <span class="nav-badge" aria-hidden="true">01</span>
+          <span>Overview</span>
+        </button>
+        <button type="button" class="nav-item" role="tab" aria-selected="false" data-section="simulation" id="nav-simulation">
+          <span class="nav-badge" aria-hidden="true">02</span>
+          <span>Simulation</span>
+        </button>
+        <button type="button" class="nav-item" role="tab" aria-selected="false" data-section="detection" id="nav-detection">
+          <span class="nav-badge" aria-hidden="true">03</span>
+          <span>Vehicle Detection</span>
+        </button>
+        <button type="button" class="nav-item" role="tab" aria-selected="false" data-section="comparison" id="nav-comparison">
+          <span class="nav-badge" aria-hidden="true">04</span>
+          <span>Algorithm Comparison</span>
+        </button>
+        <button type="button" class="nav-item" role="tab" aria-selected="false" data-section="history" id="nav-history">
+          <span class="nav-badge" aria-hidden="true">05</span>
+          <span>Run History</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="status-pill" id="backend-health-pill">
+          <span class="status-dot dot-pending" id="health-dot" aria-hidden="true"></span>
+          <span id="health-label">Connecting to API…</span>
+        </div>
+        <p class="prototype-disclaimer" id="prototype-notice">
+          Research &amp; queue-simulation prototype only. Localhost-only default; authentication &amp; TLS required for public deployment.
+        </p>
+      </div>
+    </aside>
+
+    <!-- Main Workspace -->
+    <div class="workspace-column">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button type="button" class="icon-btn mobile-only" id="btn-open-nav" aria-label="Open navigation menu">&#9776;</button>
+          <div>
+            <h2 class="section-heading" id="topbar-title">System Overview</h2>
+            <p class="section-subheading" id="topbar-subtitle">Real-time control telemetry &amp; persisted run analytics</p>
+          </div>
+        </div>
+        <div class="topbar-right">
+          <div class="meta-chip" title="Provenance separates simulated exact vehicle counts from camera-estimated counts">
+            <span class="meta-label">Provenance</span>
+            <strong id="top-provenance" class="provenance-badge provenance-sim">SIMULATION / MEASURED</strong>
+          </div>
+          <div class="meta-chip">
+            <span class="meta-label">Active Run</span>
+            <strong id="top-run-id">None</strong>
+          </div>
+          <div class="meta-chip">
+            <span class="meta-label">Status</span>
+            <strong id="top-run-status" class="state-badge state-none">IDLE</strong>
+          </div>
+          <div class="meta-chip">
+            <span class="meta-label">Sim Clock</span>
+            <strong id="top-sim-clock">0.0s</strong>
+          </div>
+        </div>
+      </header>
+
+      <div id="global-alert-region" class="alert-region" aria-live="polite"></div>
+
+      <main id="main-content" class="main-content" tabindex="-1">
+        <!-- ============================================================
+             SECTION 1: OVERVIEW
+             ============================================================ -->
+        <section id="view-overview" class="view-section active" aria-labelledby="nav-overview">
+          <div id="overview-empty-state" class="empty-card">
+            <h3>No Simulation Run Selected</h3>
+            <p>
+              No fabricated default traffic data is displayed. Create a simulation run in the
+              <strong>Simulation</strong> tab or open a persisted run from <strong>Run History</strong> to inspect live and historical metrics.
+            </p>
+            <div class="btn-row">
+              <button type="button" class="btn btn-primary" data-goto-section="simulation">Configure &amp; Run Simulation</button>
+              <button type="button" class="btn btn-secondary" data-goto-section="history">Browse Historical Runs</button>
+            </div>
+          </div>
+
+          <div id="overview-content" class="hidden">
+            <div class="panel-header">
+              <div>
+                <h3>Active Run Telemetry Summary</h3>
+                <p class="muted-text" id="overview-run-caption">—</p>
+              </div>
+              <div class="btn-row">
+                <span id="overview-completeness-badge" class="badge badge-ok">Telemetry Complete</span>
+                <button type="button" class="btn btn-secondary btn-sm" data-goto-section="simulation">Open Live Stage</button>
+              </div>
+            </div>
+
+            <div class="kpi-grid" id="overview-kpi-grid">
+              <!-- Populated from actual backend metrics -->
+            </div>
+
+            <div class="two-col-grid">
+              <article class="card">
+                <div class="card-header">
+                  <h4>Waiting Time &amp; Discharge Semantics</h4>
+                  <span class="badge badge-info">Measured in Simulation</span>
+                </div>
+                <dl class="metric-def-list">
+                  <div>
+                    <dt>Single-Intersection Departures vs Network Exits</dt>
+                    <dd id="ov-service-semantics">—</dd>
+                  </div>
+                  <div>
+                    <dt>Completed vs Observed-All Waiting Time</dt>
+                    <dd id="ov-wait-semantics">—</dd>
+                  </div>
+                  <div>
+                    <dt>Demand-Normalized vs Raw Fairness Index</dt>
+                    <dd id="ov-fairness-semantics">—</dd>
+                  </div>
+                  <div>
+                    <dt>Conservation &amp; Completeness Verification</dt>
+                    <dd id="ov-conservation-semantics">—</dd>
+                  </div>
+                </dl>
+              </article>
+
+              <article class="card">
+                <div class="card-header">
+                  <h4>Quick Navigation &amp; Active Context</h4>
+                </div>
+                <p class="muted-text" id="ov-context-note">
+                  All figures above come strictly from backend `/api/v1/runs/{run_id}/snapshot` and `/metrics` responses.
+                </p>
+                <div class="btn-row wrap">
+                  <button type="button" class="btn btn-primary btn-sm" data-goto-section="simulation">Simulation View</button>
+                  <button type="button" class="btn btn-secondary btn-sm" data-goto-section="comparison">Algorithm Comparison</button>
+                  <button type="button" class="btn btn-secondary btn-sm" data-goto-section="detection">Vehicle Detection</button>
+                  <button type="button" class="btn btn-secondary btn-sm" data-goto-section="history">Run History &amp; Exports</button>
+                </div>
+              </article>
+            </div>
+          </div>
+        </section>
+
+        <!-- ============================================================
+             SECTION 2: SIMULATION
+             ============================================================ -->
+        <section id="view-simulation" class="view-section" aria-labelledby="nav-simulation">
+          <div class="sim-top-layout">
+            <!-- Config Form -->
+            <article class="card config-card">
+              <div class="card-header">
+                <h3>Simulation Configuration</h3>
+                <span class="badge badge-info">Server-Validated</span>
+              </div>
+              <form id="sim-config-form" novalidate>
+                <div class="form-grid">
+                  <div class="form-field">
+                    <label for="cfg-run-type">Simulation Mode</label>
+                    <select id="cfg-run-type" name="run_type">
+                      <option value="single_intersection">Single Intersection (I1)</option>
+                      <option value="multi_intersection">Multi-Intersection (2×2 Network)</option>
+                    </select>
+                  </div>
+
+                  <div class="form-field">
+                    <label for="cfg-algorithm">Scheduling Algorithm</label>
+                    <select id="cfg-algorithm" name="algorithm"></select>
+                  </div>
+
+                  <div class="form-field">
+                    <label for="cfg-scenario">Traffic Scenario</label>
+                    <select id="cfg-scenario" name="scenario"></select>
+                  </div>
+
+                  <div class="form-field">
+                    <label for="cfg-phase-plan">Signal Phase Plan</label>
+                    <select id="cfg-phase-plan" name="phase_plan"></select>
+                  </div>
+
+                  <div class="form-field">
+                    <label for="cfg-duration">Duration <span class="unit">(sec)</span></label>
+                    <input type="number" id="cfg-duration" name="duration_sec" min="1" max="3600" step="1" value="120" required>
+                  </div>
+
+                  <div class="form-field">
+                    <label for="cfg-seed">Random Seed <span class="unit">(int)</span></label>
+                    <input type="number" id="cfg-seed" name="seed" min="0" step="1" value="42" required>
+                  </div>
+
+                  <div class="form-field">
+                    <label for="cfg-tick-dt">Tick Step <span class="unit">(sec)</span></label>
+                    <input type="number" id="cfg-tick-dt" name="tick_dt_sec" min="0.05" max="10" step="0.05" value="0.5" required>
+                  </div>
+
+                  <div class="form-field">
+                    <label for="cfg-adaptive-dt" title="Interval between adaptive scheduling checkpoints (Hybrid / FCFS / Priority)">
+                      Decision Interval <span class="unit">(sec)</span>
+                    </label>
+                    <input type="number" id="cfg-adaptive-dt" name="adaptive_decision_interval_sec" min="0.1" max="60" step="0.1" value="1.0" required>
+                  </div>
+
+                  <div class="form-field">
+                    <label for="cfg-obs-dt">Observation Sample <span class="unit">(sec)</span></label>
+                    <input type="number" id="cfg-obs-dt" name="observation_interval_sec" min="0.25" max="60" step="0.25" value="1.0" required>
+                  </div>
+                </div>
+
+                <div class="toggle-grid">
+                  <label class="checkbox-field" title="Gradually raises priority for queued lanes waiting near or beyond max_wait_sec">
+                    <input type="checkbox" id="cfg-starvation" name="starvation_enabled" checked>
+                    <span>Starvation Prevention</span>
+                  </label>
+                  <label class="checkbox-field" id="wrap-cfg-coord" title="Applies only to 2x2 network Hybrid coordination">
+                    <input type="checkbox" id="cfg-coordination" name="coordination_enabled" checked>
+                    <span>Multi-Intersection Coordination</span>
+                  </label>
+                  <label class="checkbox-field" id="wrap-cfg-spillback" title="Blocks or damps green phases feeding congested downstream links">
+                    <input type="checkbox" id="cfg-spillback" name="spillback_aware" checked>
+                    <span>Downstream-Aware Scheduling</span>
+                  </label>
+                  <label class="checkbox-field" id="wrap-cfg-greenwave" title="Lookahead arrival boost for platoon progression along connecting links">
+                    <input type="checkbox" id="cfg-greenwave" name="green_wave_enabled" checked>
+                    <span>Green-Wave Coordination</span>
+                  </label>
+                </div>
+                <p class="form-note" id="cfg-constraint-note"></p>
+
+                <div id="sim-form-error" class="inline-error hidden" role="alert"></div>
+
+                <!-- Lifecycle Buttons -->
+                <div class="control-bar" aria-label="Simulation Lifecycle Controls">
+                  <button type="submit" class="btn btn-primary" id="btn-create-run">Create Run</button>
+                  <button type="button" class="btn btn-success" id="btn-start-run" disabled>Start</button>
+                  <button type="button" class="btn btn-warning" id="btn-pause-run" disabled>Pause</button>
+                  <button type="button" class="btn btn-success" id="btn-resume-run" disabled>Resume</button>
+                  <div class="step-group">
+                    <input type="number" id="step-count-input" min="1" max="50" step="1" value="1" aria-label="Number of discrete simulation steps">
+                    <button type="button" class="btn btn-secondary" id="btn-step-run" disabled>Step</button>
+                  </div>
+                  <button type="button" class="btn btn-danger" id="btn-stop-run" disabled>Stop</button>
+                  <button type="button" class="btn btn-secondary" id="btn-reset-run" disabled title="Preserves current run in SQLite and launches a new CREATED run from same trace &amp; config">Reset (New Run)</button>
+                </div>
+              </form>
+            </article>
+
+            <!-- Live Stage (Single or Multi SVG) -->
+            <article class="card stage-card">
+              <div class="card-header">
+                <div>
+                  <h3 id="stage-title">Intersection Visualization Stage</h3>
+                  <p class="muted-text" id="stage-subtitle">
+                    Simplified FIFO queue-based simulation (schematic queue &amp; link occupancy representation — not microscopic trajectories).
+                  </p>
+                </div>
+                <div class="stage-meta-badges">
+                  <span class="badge badge-info" id="stage-phase-badge">Phase: —</span>
+                  <span class="badge badge-neutral" id="stage-signal-badge">Signal: ALL_RED</span>
+                  <span class="badge badge-neutral" id="stage-countdown-badge">Rem: 0.0s</span>
+                </div>
+              </div>
+
+              <div id="stage-empty" class="empty-inline">
+                Create or select a simulation run to inspect real-time traffic signal states, queues, and link occupancy.
+              </div>
+
+              <div id="single-viz-container" class="viz-container hidden">
+                <div class="single-viz-layout">
+                  <div class="svg-wrapper">
+                    <svg id="single-intersection-svg" viewBox="0 0 640 520" role="img" aria-label="Four-way single intersection schematic traffic visualization"></svg>
+                  </div>
+                  <div class="lane-inspector" id="single-lane-table-wrap">
+                    <h4>Lane Queue &amp; Density Telemetry</h4>
+                    <div class="table-scroll">
+                      <table class="data-table compact">
+                        <thead>
+                          <tr>
+                            <th>Lane</th>
+                            <th>Role</th>
+                            <th>Signal</th>
+                            <th>Occ / Q / Ovf</th>
+                            <th>Density</th>
+                            <th>Oldest Wait</th>
+                            <th>Starvation</th>
+                          </tr>
+                        </thead>
+                        <tbody id="single-lane-tbody"></tbody>
+                      </table>
+                    </div>
+                    <p class="muted-text small-note" id="single-decision-note">Latest Scheduler Decision: —</p>
+                  </div>
+                </div>
+              </div>
+
+              <div id="network-viz-container" class="viz-container hidden">
+                <div class="network-viz-layout">
+                  <div class="svg-wrapper">
+                    <svg id="network-map-svg" viewBox="0 0 760 540" role="img" aria-label="2x2 Multi-intersection road network topology visualization"></svg>
+                  </div>
+                  <aside class="inspector-panel" id="network-inspector-panel" aria-live="polite">
+                    <h4>Node / Link Inspector</h4>
+                    <p class="muted-text small-note">Click any intersection (I1–I4) or directed road link on the map to inspect details.</p>
+                    <div id="network-inspector-body" class="inspector-body"></div>
+                  </aside>
+                </div>
+              </div>
+            </article>
+          </div>
+
+          <!-- Starvation & Congestion + Green-Wave Analytics -->
+          <div class="two-col-grid">
+            <article class="card">
+              <div class="card-header">
+                <h3>Congestion &amp; Starvation Analytics</h3>
+                <span class="badge badge-warning" id="starv-unresolved-badge">0 Unresolved</span>
+              </div>
+              <div class="mini-kpi-row" id="congestion-starv-kpis"></div>
+              <p class="info-callout">
+                <strong>Note on Downstream Congestion:</strong> Zero <em>stop-bar spillback movement-seconds</em> does not imply zero downstream congestion; vehicles can still accumulate blocked demand or wait at congested connecting link ends without blocking upstream stop bars.
+              </p>
+              <h5>Recent Starvation Events</h5>
+              <div class="table-scroll max-h-220">
+                <table class="data-table compact">
+                  <thead>
+                    <tr>
+                      <th>Sim Time</th>
+                      <th>Intersection / Lane</th>
+                      <th>Event</th>
+                      <th>Status</th>
+                      <th>Wait (s)</th>
+                    </tr>
+                  </thead>
+                  <tbody id="live-starvation-tbody">
+                    <tr><td colspan="5" class="muted-center">No starvation events recorded.</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </article>
+
+            <article class="card">
+              <div class="card-header">
+                <h3>Green-Wave &amp; Downstream Coordination</h3>
+                <span class="badge badge-neutral" id="coord-status-badge">Disabled</span>
+              </div>
+              <div class="mini-kpi-row" id="greenwave-kpis"></div>
+              <p class="info-callout">
+                <strong>Coordination Scope:</strong> Attributed green-wave admissions reflect vehicles admitted onto downstream-fed links during lookahead-boosted green intervals; this is not a claim of guaranteed uninterrupted multi-hop progression.
+              </p>
+              <h5>Connecting Link Status &amp; Anticipation</h5>
+              <div class="table-scroll max-h-220">
+                <table class="data-table compact">
+                  <thead>
+                    <tr>
+                      <th>Link</th>
+                      <th>Occ + Res / Cap (PCU)</th>
+                      <th>Ratio</th>
+                      <th>In Transit</th>
+                      <th>Link-End Wait (PCU)</th>
+                    </tr>
+                  </thead>
+                  <tbody id="live-links-tbody">
+                    <tr><td colspan="5" class="muted-center">Single-intersection run or no links active.</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </article>
+          </div>
+
+          <!-- Real-Time Charts -->
+          <article class="card">
+            <div class="card-header">
+              <div>
+                <h3>Real-Time Telemetry Charts</h3>
+                <p class="muted-text">Computed strictly from persisted &amp; streamed backend observations (cumulative vs instantaneous metrics separated).</p>
+              </div>
+              <span class="badge badge-info" id="charts-sample-count">0 samples</span>
+            </div>
+            <div id="chartjs-missing-banner" class="inline-warning hidden">
+              Chart.js asset failed to load; showing textual summary fallback while keeping simulation controls active.
+            </div>
+            <div class="charts-grid" id="sim-charts-grid">
+              <div class="chart-card">
+                <h5>Queue Length over Simulation Time <span class="unit">(Instantaneous Vehicles)</span></h5>
+                <div class="chart-box"><canvas id="chart-queue-time" aria-label="Queue length over simulation time"></canvas></div>
+                <p class="chart-fallback hidden" data-fallback-for="chart-queue-time"></p>
+              </div>
+              <div class="chart-card">
+                <h5>Lane Density over Time <span class="unit">(PCU / Lane Capacity)</span></h5>
+                <div class="chart-box"><canvas id="chart-density-time" aria-label="Lane density over time"></canvas></div>
+                <p class="chart-fallback hidden" data-fallback-for="chart-density-time"></p>
+              </div>
+              <div class="chart-card">
+                <h5>Arrivals &amp; Departures <span class="unit">(Cumulative Vehicles)</span></h5>
+                <div class="chart-box"><canvas id="chart-arrivals-departures" aria-label="Cumulative arrivals and departures"></canvas></div>
+                <p class="chart-fallback hidden" data-fallback-for="chart-arrivals-departures"></p>
+              </div>
+              <div class="chart-card">
+                <h5>Observed Wait &amp; Throughput <span class="unit">(sec / vpm)</span></h5>
+                <div class="chart-box"><canvas id="chart-wait-throughput" aria-label="Observed waiting time and throughput"></canvas></div>
+                <p class="chart-fallback hidden" data-fallback-for="chart-wait-throughput"></p>
+              </div>
+              <div class="chart-card">
+                <h5>Per-Intersection Queue / Link Occupancy</h5>
+                <div class="chart-box"><canvas id="chart-intersection-link" aria-label="Per-intersection queue comparison and link occupancy"></canvas></div>
+                <p class="chart-fallback hidden" data-fallback-for="chart-intersection-link"></p>
+              </div>
+              <div class="chart-card">
+                <h5>Starvation Aging &amp; Signal Phase Timeline</h5>
+                <div class="chart-box"><canvas id="chart-starv-signal" aria-label="Starvation aging score and signal transitions timeline"></canvas></div>
+                <p class="chart-fallback hidden" data-fallback-for="chart-starv-signal"></p>
+              </div>
+            </div>
+          </article>
+        </section>
+
+        <!-- ============================================================
+             SECTION 3: VEHICLE DETECTION
+             ============================================================ -->
+        <section id="view-detection" class="view-section" aria-labelledby="nav-detection">
+          <div class="panel-header">
+            <div>
+              <h3>YOLOv8 Vehicle Detection &amp; Lane Density</h3>
+              <p class="muted-text">All camera-derived counts and waiting estimates carry <strong class="provenance-badge provenance-video">VIDEO / ESTIMATED</strong> provenance, separated from simulation metrics.</p>
+            </div>
+            <span class="badge badge-warning">No Live YOLO Startup Overhead</span>
+          </div>
+
+          <div class="info-callout" id="det-honest-notice">
+            Dashboard startup does not load YOLO model weights or perform browser-side video decoding. Inspect verified CLI outputs below or import pre-computed JSON lane observations into SQLite.
+          </div>
+
+          <div class="two-col-grid">
+            <article class="card">
+              <div class="card-header">
+                <h4>Verified Sample Annotated Outputs</h4>
+                <div class="btn-row">
+                  <button type="button" class="btn btn-secondary btn-sm active" id="btn-gallery-lane">Phase 4 Lane ROIs</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-gallery-det">Phase 3 Tracking</button>
+                </div>
+              </div>
+              <div class="sample-viewer">
+                <img id="det-sample-img" src="" alt="Annotated traffic detection sample frame" class="sample-img hidden">
+                <p id="det-sample-empty" class="muted-text">Loading sample outputs…</p>
+                <div class="sample-thumbs" id="det-sample-thumbs"></div>
+              </div>
+              <div class="cli-box">
+                <p><strong>Run Locally via CLI:</strong></p>
+                <code id="det-cli-detection">.\.venv\Scripts\python.exe scripts/demo_detection.py</code>
+                <code id="det-cli-density">.\.venv\Scripts\python.exe scripts/demo_lane_density.py</code>
+                <details>
+                  <summary>Sample Video Attribution &amp; ROI Configuration</summary>
+                  <pre id="det-attribution-pre" class="code-pre"></pre>
+                  <div class="table-scroll">
+                    <table class="data-table compact">
+                      <thead>
+                        <tr><th>Lane</th><th>Approach</th><th>Role</th><th>Eligible</th><th>Capacity (PCU)</th></tr>
+                      </thead>
+                      <tbody id="det-roi-tbody"></tbody>
+                    </table>
+                  </div>
+                </details>
+              </div>
+            </article>
+
+            <article class="card">
+              <div class="card-header">
+                <h4>Persisted Video-Analysis Runs &amp; Observation Import</h4>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-refresh-video-runs">Refresh</button>
+              </div>
+
+              <div class="form-field">
+                <label for="det-run-select">Select Persisted Video-Analysis Run</label>
+                <select id="det-run-select"></select>
+              </div>
+
+              <div id="det-run-empty" class="empty-inline">
+                No persisted <code>video_analysis</code> runs in SQLite yet. Import valid CLI JSON observations below to persist and chart real video-derived metrics.
+              </div>
+
+              <div id="det-run-detail" class="hidden">
+                <div class="chart-box-sm"><canvas id="chart-video-density" aria-label="Video lane density over time"></canvas></div>
+                <div class="table-scroll max-h-220">
+                  <table class="data-table compact">
+                    <thead>
+                      <tr>
+                        <th>t (s)</th>
+                        <th>Lane (Role)</th>
+                        <th>Occ</th>
+                        <th>Queue Est.</th>
+                        <th>PCU</th>
+                        <th>Density</th>
+                        <th>Wait Est. (s)</th>
+                        <th>Provenance</th>
+                      </tr>
+                    </thead>
+                    <tbody id="det-obs-tbody"></tbody>
+                  </table>
+                </div>
+              </div>
+
+              <details class="import-details">
+                <summary>Import Verified CLI Video-Observation JSON Payload</summary>
+                <form id="det-import-form" class="import-form">
+                  <div class="form-grid">
+                    <div class="form-field">
+                      <label for="det-source-label">Source Label</label>
+                      <input type="text" id="det-source-label" value="chiang_mai_intersection_cli" required>
+                    </div>
+                    <div class="form-field">
+                      <label for="det-intersection-id">Camera / Intersection ID</label>
+                      <input type="text" id="det-intersection-id" value="CAM_CHIANG_MAI" required>
+                    </div>
+                  </div>
+                  <div class="form-field">
+                    <label for="det-json-input">JSON Observations Array (must declare <code>source_type="video"</code>, <code>metric_precision="estimated"</code>)</label>
+                    <textarea id="det-json-input" rows="5" placeholder='[{"lane_id":"EAST_IN","approach":"E","timestamp_sec":1.0,"source_type":"video","metric_precision":"estimated","occupancy_count":3,"queued_count":1,"pcu_load":3.5,"capacity_pcu":12.0,"estimated_wait_sec":4.2,"lane_role":"incoming"}]'></textarea>
+                  </div>
+                  <div id="det-import-error" class="inline-error hidden"></div>
+                  <button type="submit" class="btn btn-primary btn-sm" id="btn-import-video-obs">Persist Verified Video Observations</button>
+                </form>
+              </details>
+            </article>
+          </div>
+        </section>
+
+        <!-- ============================================================
+             SECTION 4: ALGORITHM COMPARISON
+             ============================================================ -->
+        <section id="view-comparison" class="view-section" aria-labelledby="nav-comparison">
+          <div class="panel-header">
+            <div>
+              <h3>Identical-Trace Algorithm Comparison</h3>
+              <p class="muted-text">Asynchronous multi-scheduler evaluation using a shared arrival trace &amp; physical constraints. <strong>Preliminary single-seed view</strong> (full multi-seed benchmarks follow in Phase 12).</p>
+            </div>
+            <span class="badge badge-info" id="cmp-status-badge">Ready</span>
+          </div>
+
+          <div class="two-col-grid-wide-right">
+            <article class="card">
+              <h4>Configure Comparison Batch</h4>
+              <form id="cmp-form">
+                <div class="form-grid">
+                  <div class="form-field">
+                    <label for="cmp-run-type">Mode</label>
+                    <select id="cmp-run-type">
+                      <option value="single_intersection">Single Intersection</option>
+                      <option value="multi_intersection" selected>Multi-Intersection (2×2)</option>
+                    </select>
+                  </div>
+                  <div class="form-field">
+                    <label for="cmp-scenario">Scenario</label>
+                    <select id="cmp-scenario"></select>
+                  </div>
+                  <div class="form-field">
+                    <label for="cmp-phase-plan">Phase Plan</label>
+                    <select id="cmp-phase-plan"></select>
+                  </div>
+                  <div class="form-field">
+                    <label for="cmp-seed">Seed</label>
+                    <input type="number" id="cmp-seed" min="0" step="1" value="42" required>
+                  </div>
+                  <div class="form-field">
+                    <label for="cmp-duration">Duration <span class="unit">(sec)</span></label>
+                    <input type="number" id="cmp-duration" min="1" max="3600" step="1" value="60" required>
+                  </div>
+                  <div class="form-field">
+                    <label for="cmp-obs-interval">Sample Interval <span class="unit">(sec)</span></label>
+                    <input type="number" id="cmp-obs-interval" min="0.25" max="60" step="0.25" value="2.0" required>
+                  </div>
+                </div>
+
+                <fieldset class="algo-fieldset">
+                  <legend>Schedulers</legend>
+                  <div id="cmp-algo-checks" class="toggle-grid"></div>
+                </fieldset>
+
+                <div class="toggle-grid">
+                  <label class="checkbox-field" id="wrap-cmp-ablations">
+                    <input type="checkbox" id="cmp-ablations" checked>
+                    <span>Include Hybrid Coordination Ablations (2×2)</span>
+                  </label>
+                  <label class="checkbox-field">
+                    <input type="checkbox" id="cmp-starvation" checked>
+                    <span>Starvation Prevention</span>
+                  </label>
+                </div>
+
+                <div id="cmp-form-error" class="inline-error hidden"></div>
+                <div class="control-bar">
+                  <button type="submit" class="btn btn-primary" id="btn-start-comparison">Run Comparison (HTTP 202)</button>
+                  <button type="button" class="btn btn-danger" id="btn-stop-comparison" disabled>Stop Comparison</button>
+                </div>
+              </form>
+
+              <div class="progress-block hidden" id="cmp-progress-block">
+                <div class="progress-row">
+                  <span id="cmp-progress-label">0 / 0 members</span>
+                  <span id="cmp-progress-pct">0%</span>
+                </div>
+                <div class="progress-track"><div class="progress-fill" id="cmp-progress-fill" style="width:0%"></div></div>
+                <p class="muted-text small-note" id="cmp-trace-note"></p>
+              </div>
+
+              <div class="recent-cmp-list">
+                <h5>Recent Persisted Comparisons</h5>
+                <select id="cmp-history-select" aria-label="Load an existing persisted comparison"></select>
+              </div>
+            </article>
+
+            <article class="card">
+              <div class="card-header">
+                <h4>Comparison Charts &amp; Results</h4>
+                <span class="muted-text small-note">Best per-metric value highlighted neutrally; verify across seeds before generalizing.</span>
+              </div>
+              <div id="cmp-failed-warning" class="inline-warning hidden"></div>
+              <div id="cmp-empty" class="empty-inline">Start a new comparison or select an existing comparison run to inspect side-by-side results.</div>
+              <div id="cmp-results-wrap" class="hidden">
+                <div class="charts-grid two-col">
+                  <div class="chart-card">
+                    <h5>Waiting Time &amp; Delay <span class="unit">(sec — Lower is Better ↓)</span></h5>
+                    <div class="chart-box"><canvas id="chart-cmp-wait"></canvas></div>
+                    <p class="chart-fallback hidden" data-fallback-for="chart-cmp-wait"></p>
+                  </div>
+                  <div class="chart-card">
+                    <h5>Throughput &amp; Exits / Departures <span class="unit">(Higher is Better ↑)</span></h5>
+                    <div class="chart-box"><canvas id="chart-cmp-throughput"></canvas></div>
+                    <p class="chart-fallback hidden" data-fallback-for="chart-cmp-throughput"></p>
+                  </div>
+                </div>
+                <div class="table-scroll">
+                  <table class="data-table compact" id="cmp-results-table">
+                    <thead>
+                      <tr>
+                        <th>Configuration</th>
+                        <th>Status</th>
+                        <th>Departures / Exits (↑)</th>
+                        <th>Obs Avg Wait (↓ s)</th>
+                        <th>Comp Avg Wait (↓ s)</th>
+                        <th>Max Wait (↓ s)</th>
+                        <th>Throughput (↑ vpm)</th>
+                        <th>TW Avg Queue (↓)</th>
+                        <th>Peak Density (↓)</th>
+                        <th>Norm. Fairness (↑)</th>
+                        <th>Starv Events</th>
+                        <th>Spillback Mv·s (↓)</th>
+                        <th>Cons.</th>
+                        <th>Action</th>
+                      </tr>
+                    </thead>
+                    <tbody id="cmp-results-tbody"></tbody>
+                  </table>
+                </div>
+              </div>
+            </article>
+          </div>
+        </section>
+
+        <!-- ============================================================
+             SECTION 5: RUN HISTORY
+             ============================================================ -->
+        <section id="view-history" class="view-section" aria-labelledby="nav-history">
+          <div class="panel-header">
+            <div>
+              <h3>Persisted Run History &amp; Audit Records</h3>
+              <p class="muted-text">All simulation and video-analysis runs stored in SQLite remain accessible across application restarts.</p>
+            </div>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-refresh-history">Refresh History</button>
+          </div>
+
+          <article class="card">
+            <div class="filter-bar">
+              <div class="form-field">
+                <label for="hist-search">Search Run / Scenario</label>
+                <input type="search" id="hist-search" placeholder="run_id or scenario…">
+              </div>
+              <div class="form-field">
+                <label for="hist-filter-type">Run Type</label>
+                <select id="hist-filter-type">
+                  <option value="">All</option>
+                  <option value="single_intersection">single_intersection</option>
+                  <option value="multi_intersection">multi_intersection</option>
+                  <option value="video_analysis">video_analysis</option>
+                </select>
+              </div>
+              <div class="form-field">
+                <label for="hist-filter-algo">Scheduler</label>
+                <select id="hist-filter-algo">
+                  <option value="">All</option>
+                  <option value="fixed_time">fixed_time</option>
+                  <option value="fcfs">fcfs</option>
+                  <option value="round_robin">round_robin</option>
+                  <option value="priority">priority</option>
+                  <option value="hybrid">hybrid</option>
+                </select>
+              </div>
+              <div class="form-field">
+                <label for="hist-filter-status">Status</label>
+                <select id="hist-filter-status">
+                  <option value="">All</option>
+                  <option value="COMPLETED">COMPLETED</option>
+                  <option value="RUNNING">RUNNING</option>
+                  <option value="PAUSED">PAUSED</option>
+                  <option value="CREATED">CREATED</option>
+                  <option value="STOPPED">STOPPED</option>
+                  <option value="FAILED">FAILED</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="table-scroll">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Run ID</th>
+                    <th>Type &amp; Provenance</th>
+                    <th>Scheduler</th>
+                    <th>Scenario</th>
+                    <th>Seed</th>
+                    <th>Status</th>
+                    <th>Sim Time / Duration</th>
+                    <th>Created (UTC)</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="hist-runs-tbody">
+                  <tr><td colspan="9" class="muted-center">Loading persisted runs…</td></tr>
+                </tbody>
+              </table>
+            </div>
+
+            <div class="pagination-bar">
+              <span id="hist-page-info" class="muted-text">0 runs</span>
+              <div class="btn-row">
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-hist-prev" disabled>Previous</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-hist-next" disabled>Next</button>
+              </div>
+            </div>
+          </article>
+
+          <!-- Run Detail Drawer / Panel -->
+          <article id="hist-detail-card" class="card hidden">
+            <div class="card-header">
+              <div>
+                <h4 id="hist-detail-title">Run Details</h4>
+                <p class="muted-text" id="hist-detail-subtitle">—</p>
+              </div>
+              <div class="btn-row wrap">
+                <select id="hist-export-dataset" aria-label="Export dataset">
+                  <option value="summary">Dataset: Summary</option>
+                  <option value="observations">Dataset: Lane Observations</option>
+                  <option value="vehicles">Dataset: Vehicle Records</option>
+                  <option value="transitions">Dataset: Signal Transitions</option>
+                  <option value="starvation">Dataset: Starvation Events</option>
+                  <option value="coordination">Dataset: Coordination Events</option>
+                  <option value="links">Dataset: Link Observations</option>
+                </select>
+                <a class="btn btn-secondary btn-sm" id="btn-export-json" href="#" download>Download JSON</a>
+                <a class="btn btn-secondary btn-sm" id="btn-export-csv" href="#" download>Download CSV</a>
+                <button type="button" class="btn btn-primary btn-sm" id="btn-hist-load-stage">Load into Overview &amp; Stage</button>
+                <button type="button" class="btn btn-danger btn-sm" id="btn-hist-delete">Delete Run</button>
+              </div>
+            </div>
+
+            <div id="hist-completeness-warning" class="inline-warning hidden"></div>
+
+            <div class="mini-kpi-row" id="hist-detail-kpis"></div>
+
+            <div class="charts-grid two-col">
+              <div class="chart-card">
+                <h5>Historical Queue &amp; Density Profile</h5>
+                <div class="chart-box"><canvas id="chart-hist-profile"></canvas></div>
+                <p class="chart-fallback hidden" data-fallback-for="chart-hist-profile"></p>
+              </div>
+              <div class="chart-card">
+                <h5>Historical Waiting &amp; Arrivals/Departures</h5>
+                <div class="chart-box"><canvas id="chart-hist-flow"></canvas></div>
+                <p class="chart-fallback hidden" data-fallback-for="chart-hist-flow"></p>
+              </div>
+            </div>
+
+            <div class="subtab-bar" role="tablist">
+              <button type="button" class="btn btn-secondary btn-sm active" data-hist-tab="transitions">Signal Transitions</button>
+              <button type="button" class="btn btn-secondary btn-sm" data-hist-tab="starvation">Starvation Events</button>
+              <button type="button" class="btn btn-secondary btn-sm" data-hist-tab="coordination">Coordination Events</button>
+              <button type="button" class="btn btn-secondary btn-sm" data-hist-tab="vehicles">Vehicle Records</button>
+            </div>
+            <div class="table-scroll max-h-280">
+              <table class="data-table compact" id="hist-subtable">
+                <thead id="hist-subtable-head"></thead>
+                <tbody id="hist-subtable-body"></tbody>
+              </table>
+            </div>
+          </article>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Confirmation Dialog for Safe Run Deletion -->
+  <dialog id="confirm-delete-dialog" class="modal-dialog" aria-labelledby="del-dialog-title">
+    <h4 id="del-dialog-title">Confirm Run Deletion</h4>
+    <p id="del-dialog-text">Are you sure you want to permanently delete this persisted run and its telemetry records?</p>
+    <div class="btn-row right">
+      <button type="button" class="btn btn-secondary" id="btn-del-cancel">Cancel</button>
+      <button type="button" class="btn btn-danger" id="btn-del-confirm">Delete Permanently</button>
+    </div>
+  </dialog>
+
+  <!-- Local Bundled Chart.js (MIT) + Modular Application Scripts -->
+  <script src="{{ url_for('static', filename='vendor/chart.umd.min.js') }}"></script>
+  <script src="{{ url_for('static', filename='js/api.js') }}"></script>
+  <script src="{{ url_for('static', filename='js/charts.js') }}"></script>
+  <script src="{{ url_for('static', filename='js/simulation.js') }}"></script>
+  <script src="{{ url_for('static', filename='js/network.js') }}"></script>
+  <script src="{{ url_for('static', filename='js/comparison.js') }}"></script>
+  <script src="{{ url_for('static', filename='js/history.js') }}"></script>
+  <script src="{{ url_for('static', filename='js/detection.js') }}"></script>
+  <script src="{{ url_for('static', filename='js/dashboard.js') }}"></script>
+</body>
+</html>

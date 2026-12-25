@@ -24,7 +24,7 @@ erDiagram
 ```
 
 ## 2. Table Catalog & Constraints
-1. **`schema_version`** (`version PK`, `applied_at_utc`, `description`): Tracks schema compatibility (`CURRENT_SCHEMA_VERSION = 1`).
+1. **`schema_version`** (`version PK`, `applied_at_utc`, `description`): Tracks schema compatibility (`CURRENT_SCHEMA_VERSION = 2`) with transactional, idempotent v1 → v2 migrations preserving existing runs, events, observations, and metrics.
 2. **`arrival_traces`** (`trace_id PK`, `trace_hash UNIQUE`, `trace_type`, `scenario`, `seed`, `duration_sec > 0`, `vehicle_count >= 0`, `trace_json`, `created_at_utc`): Content-deduplicated traces enabling identical-input benchmarking and reproducibility.
 3. **`simulation_runs`** (`run_id PK`, `run_type CHECK`, `status CHECK`, `algorithm`, `scenario`, `seed`, `duration_sec > 0`, `tick_dt_sec > 0`, `adaptive_decision_interval_sec > 0`, `phase_plan`, booleans `starvation_enabled`, `coordination_enabled`, `spillback_aware`, `green_wave_enabled`, `saturation_flow_pcu_per_sec > 0`, `source_type CHECK ('simulation'|'video')`, `metric_precision CHECK ('measured'|'estimated')`, `arrival_trace_id FK SET NULL`, `arrival_trace_hash`, `app_version`, `schema_version`, `current_sim_time_sec`, `cursor_gaps_detected`, `telemetry_complete`, `created_at_utc`, `started_at_utc`, `completed_at_utc`, `updated_at_utc`, `error_message`).
 4. **`run_configurations`** (`run_id PK/FK CASCADE`, `effective_config_json`, `starvation_config_json`, `coordination_config_json`, `network_topology_json`, `lane_capacities_json`, `pcu_weights_json`, `config_hash`).
@@ -44,3 +44,9 @@ erDiagram
 ## 3. Indexes & Data Retention
 - Indexes cover `simulation_runs(status, created_at_utc DESC)`, `(run_type, algorithm, scenario, created_at_utc DESC)`, time-series lookups on `(run_id, timestamp_sec, ...)`, sequence pagination on transitions/starvation/coordination events, vehicle status filtering, and comparison membership ordering.
 - Deleting a run via `DELETE /api/v1/runs/{run_id}` uses `ON DELETE CASCADE` to clean up all scoped observations, decisions, events, vehicles, transfers, metrics, and comparison member references cleanly.
+
+## 4. Schema Migrations (`v1 -> v2`)
+- `CURRENT_SCHEMA_VERSION = 2` upgrades both original Phase 10 `v1` databases and intermediate `v1` databases already holding corrected columns.
+- Column additions (`simulation_runs.cursor_gaps_detected`, `simulation_runs.telemetry_complete`, `run_metrics.last_snapshot_json`, `run_metrics.cursor_gaps_detected`, `run_metrics.telemetry_complete`, `run_metrics.ordinary_green_link_admissions`) inspect `PRAGMA table_info` first so repeated runs remain idempotent.
+- When `comparison_runs` lacks async progress columns or `'STOPPED'` in its status `CHECK` constraint, `v1 -> v2` safely preserves existing `comparison_runs` (mapping legacy `'PARTIAL'` to `'FAILED'`) and `comparison_members` rows while rebuilding the table inside the migration transaction.
+- Every migration executes atomically (`BEGIN IMMEDIATE ... COMMIT` with full `ROLLBACK` on error), preserves existing databases on failure, runs `PRAGMA foreign_key_check`, and rejects newer unknown schema versions cleanly.

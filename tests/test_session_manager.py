@@ -137,8 +137,8 @@ class TestSimulationSessionManager(unittest.TestCase):
         )["run_id"]
         self.mgr.start_run(r_dense)
         self.mgr.start_run(r_sparse)
-        self.mgr.wait_for_run(r_dense)
-        self.mgr.wait_for_run(r_sparse)
+        self.mgr.wait_for_run(r_dense, timeout_sec=90.0)
+        self.mgr.wait_for_run(r_sparse, timeout_sec=90.0)
 
         m_dense = self.mgr.get_metrics(r_dense)["summary"]
         m_sparse = self.mgr.get_metrics(r_sparse)["summary"]

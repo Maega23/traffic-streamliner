@@ -47,7 +47,10 @@ All validation (`400`), missing-resource (`404`), lifecycle-conflict (`409`), si
 | `GET` | `/api/v1/comparisons/{comparison_id}` | Retrieve comparison progress (`completed_members`/`total_members`/`progress_pct`) & member metrics | `200`, `404` |
 | `POST` | `/api/v1/comparisons/{comparison_id}/stop` | Stop an active comparison safely (`RUNNING -> STOPPED`) | `200`, `404`, `409` |
 | `POST` | `/api/v1/video-runs` | Create `video_analysis` provenance session (`source_type=video`, `metric_precision=estimated`) | `201`, `400` |
-| `POST` | `/api/v1/video-runs/{run_id}/observations` | Persist verified CV lane observations without mixing with simulation telemetry | `201`, `400`, `404`, `409` |
+| `POST` | `/api/v1/video-runs/{run_id}/observations` | Persist verified CV lane observations (computing PCU/density when `vehicle_counts_by_type` provided) and mark run `COMPLETED` | `201`, `400`, `404`, `409` |
+| `GET` | `/api/v1/video-samples` | List pre-rendered Phase 3/4 sample PNG frames, ROI config summary, attribution, and CLI commands (no YOLO load) | `200` |
+| `GET` | `/api/v1/video-samples/image/{folder}/{filename}` | Safely serve PNG frames strictly from `frames` or `lane_frames` (`400` on invalid/traversal patterns) | `200`, `400`, `404` |
+| `GET` | `/` | Serve the Phase 11 HTML5 Traffic Control Center dashboard (`templates/index.html`) | `200` |
 
 ## 3. Lifecycle Transitions & Restart Behavior
 - **Valid States:** `CREATED`, `RUNNING`, `PAUSED`, `COMPLETED`, `STOPPED`, `FAILED`.

@@ -37,7 +37,7 @@ class TestBackendApiV1(unittest.TestCase):
     def test_discovery_endpoints_and_validation_errors(self) -> None:
         r_health = self.client.get("/api/v1/health")
         self.assertEqual(r_health.status_code, 200)
-        self.assertEqual(r_health.get_json()["database"]["schema_version"], 1)
+        self.assertEqual(r_health.get_json()["database"]["schema_version"], 2)
 
         self.assertEqual(self.client.get("/api/v1/config").status_code, 200)
         self.assertEqual(len(self.client.get("/api/v1/schedulers").get_json()["schedulers"]), 5)

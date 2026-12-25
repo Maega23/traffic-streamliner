@@ -23,7 +23,13 @@ include-package-data = true
 where = ["src"]
 
 [tool.setuptools.package-data]
-traffic_streamliner = ["storage/*.sql"]
+traffic_streamliner = [
+    "storage/*.sql",
+    "web/templates/*.html",
+    "web/static/css/*.css",
+    "web/static/js/*.js",
+    "web/static/vendor/*",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

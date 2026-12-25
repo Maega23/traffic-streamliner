@@ -1134,7 +1134,7 @@ class TrafficRepository:
                 SELECT cm.label, cm.member_order, sr.run_id, sr.algorithm, sr.status,
                        sr.starvation_enabled, sr.coordination_enabled, sr.spillback_aware,
                        sr.green_wave_enabled, sr.source_type, sr.metric_precision,
-                       rm.summary_json, rm.conservation_verified
+                       rm.summary_json, rm.conservation_verified, rm.peak_density
                 FROM comparison_members cm
                 JOIN simulation_runs sr ON sr.run_id = cm.run_id
                 LEFT JOIN run_metrics rm ON rm.run_id = cm.run_id
