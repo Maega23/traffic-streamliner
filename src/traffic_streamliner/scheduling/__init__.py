@@ -10,6 +10,7 @@ from traffic_streamliner.scheduling.base import (
     SchedulingHistory,
     aggregate_phase_demands,
     clamp_green_duration,
+    has_sensed_unblocked_observations,
     validate_scheduler_inputs,
 )
 from traffic_streamliner.scheduling.fcfs import FCFSScheduler

@@ -18,6 +18,7 @@ from traffic_streamliner.scheduling.base import (
     aggregate_phase_demands,
     build_input_metrics_map,
     clamp_green_duration,
+    has_sensed_unblocked_observations,
     resolve_blocked_phases,
     resolve_fallback_phase,
     summarize_availability_status,
@@ -92,20 +93,32 @@ class FCFSScheduler(BaseScheduler):
         excluded = tuple(sorted(d.phase_id for d in demands if d.is_blocked))
 
         if not active:
-            fallback = resolve_fallback_phase(phases, current_phase_id, blocked_phases=blocked_set)
+            fallback = resolve_fallback_phase(
+                phases, current_phase_id, blocked_phases=blocked_set, demands=demands
+            )
             status_note = summarize_availability_status(demands)
+            has_sensed = has_sensed_unblocked_observations(demands)
+            prefix = (
+                "idle confirmed-empty fallback (NOT density-based)"
+                if has_sensed
+                else "unsensed fallback (NOT density-based)"
+            )
             return SchedulingDecision(
                 selected_phase_id=fallback.phase_id,
                 green_duration_sec=self._timings.min_green_sec,
                 algorithm=self.algorithm,
                 priority_score=0.0,
                 candidate_scores=candidate_scores,
-                score_breakdown={"min_green_sec": self._timings.min_green_sec},
+                score_breakdown={
+                    "min_green_sec": self._timings.min_green_sec,
+                    "is_density_based": 0.0,
+                    "has_sensed_observations": 1.0 if has_sensed else 0.0,
+                },
                 input_metrics=build_input_metrics_map(demands),
                 source_type=snapshot.source_type,
                 metric_precision=snapshot.metric_precision,
                 blocked_phases_excluded=excluded,
-                reason=f"FCFS idle fallback to {fallback.phase_id} ({status_note}).",
+                reason=f"FCFS {prefix} to {fallback.phase_id} ({status_note}).",
             )
 
         winner = min(active, key=self._rank_key)
@@ -141,6 +154,8 @@ class FCFSScheduler(BaseScheduler):
                 ),
                 "effective_pcu": effective_pcu,
                 "green_duration_sec": green_sec,
+                "is_density_based": 1.0,
+                "has_sensed_observations": 1.0,
             },
             input_metrics=build_input_metrics_map(demands),
             source_type=snapshot.source_type,

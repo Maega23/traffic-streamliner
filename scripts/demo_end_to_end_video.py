@@ -107,12 +107,17 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     detector = VehicleDetector(vision_cfg, device=cfg.system.device)
     lane_analyzer = LaneAnalyzer(roi_cfg, vision_cfg.lane_analysis)
-    bridge = VideoSignalBridge(
-        cfg,
-        intersection_id="OFFLINE_VIDEO_DEMO",
-        algorithm=SchedulingAlgorithm(args.scheduler),
-        adaptive_decision_interval_sec=args.decision_interval,
-    )
+    try:
+        bridge = VideoSignalBridge(
+            cfg,
+            intersection_id="OFFLINE_VIDEO_DEMO",
+            algorithm=SchedulingAlgorithm(args.scheduler),
+            adaptive_decision_interval_sec=args.decision_interval,
+        )
+    except ValueError as exc:
+        detector.close()
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
 
     frames_dir = Path(args.save_frames_dir) if args.save_frames_dir else None
     if frames_dir is not None:
@@ -140,7 +145,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     print(
                         f"[t={step.timestamp_sec:5.2f}s] FSM={step.signal_state:7s}({step.active_phase_id or 'ALL_RED':7s} "
                         f"rem={step.remaining_state_sec:4.1f}s) | Rec={step.recommended_phase_id}({step.recommended_green_sec or 0:.0f}s) "
-                        f"| {elig_txt} | unavail={len(step.unavailable_or_ineligible_lanes)}"
+                        f"[{step.recommendation_basis}] | {elig_txt or 'NO_ELIGIBLE_SENSED_LANES'} | unavail={len(step.unavailable_or_ineligible_lanes)}"
                     )
                     for tr in step.new_signal_transitions:
                         print(

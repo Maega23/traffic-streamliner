@@ -13,9 +13,13 @@ SRC_DIR = PROJECT_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from traffic_streamliner.config import load_config
+from traffic_streamliner.config import ConfigError, load_config
 from traffic_streamliner.evaluation.plots import generate_benchmark_plots
-from traffic_streamliner.evaluation.runner import BenchmarkRunner, load_benchmark_config
+from traffic_streamliner.evaluation.runner import (
+    BenchmarkRunner,
+    load_benchmark_config,
+    validate_benchmark_config,
+)
 
 
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
@@ -74,11 +78,16 @@ def _fmt_pct(paired: Optional[dict]) -> str:
 def main(argv: Optional[List[str]] = None) -> int:
     args = parse_args(argv)
     app_cfg = load_config(PROJECT_ROOT / "configs" / "default_config.yaml")
-    bench_cfg = load_benchmark_config(args.config)
-    if args.duration is not None:
-        bench_cfg = replace(bench_cfg, duration_sec=float(args.duration))
-    if args.seeds is not None:
-        bench_cfg = replace(bench_cfg, seeds=tuple(int(s) for s in args.seeds))
+    try:
+        bench_cfg = load_benchmark_config(args.config)
+        if args.duration is not None:
+            bench_cfg = replace(bench_cfg, duration_sec=float(args.duration))
+        if args.seeds is not None:
+            bench_cfg = replace(bench_cfg, seeds=tuple(int(s) for s in args.seeds))
+        validate_benchmark_config(bench_cfg)
+    except ConfigError as exc:
+        print(f"ERROR: Invalid benchmark configuration: {exc}", file=sys.stderr)
+        return 1
 
     runner = BenchmarkRunner(app_cfg, bench_cfg)
     bundle = runner.run_all(output_dir=args.output_dir)

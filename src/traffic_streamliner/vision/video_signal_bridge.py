@@ -10,7 +10,8 @@ IMPORTANT SCOPE & SAFETY NOTICE:
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
+import math
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 import cv2
@@ -30,6 +31,7 @@ from traffic_streamliner.control import (
 from traffic_streamliner.core.models import (
     IntersectionSnapshot,
     LaneObservation,
+    LaneRole,
     MetricPrecision,
     PhaseDefinition,
     PhasePlanType,
@@ -64,9 +66,12 @@ class VideoSignalStep:
     continuous_green_sec: float
     approach_lights: Dict[str, str]
     most_congested_eligible_lane: Optional[str]
+    eligible_sensed_lanes: List[str]
     eligible_lanes_summary: Dict[str, Dict[str, Any]]
     unavailable_or_ineligible_lanes: List[str]
+    approach_sensing_status: Dict[str, str]
     decision_issued_now: bool
+    recommendation_basis: str
     recommended_phase_id: Optional[str]
     recommended_green_sec: Optional[float]
     recommendation_reason: str
@@ -74,6 +79,38 @@ class VideoSignalStep:
     starvation_override: bool
     new_starvation_events: List[Dict[str, Any]]
     new_signal_transitions: List[Dict[str, Any]]
+
+
+def _validate_positive_finite(value: Any, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be numeric, got {value!r}")
+    f = float(value)
+    if not math.isfinite(f) or f <= 0.0:
+        raise ValueError(f"{name} must be a finite positive number > 0, got {value!r}")
+    return f
+
+
+def _validate_non_negative_finite(value: Any, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be numeric, got {value!r}")
+    f = float(value)
+    if not math.isfinite(f) or f < 0.0:
+        raise ValueError(f"{name} must be finite and >= 0, got {value!r}")
+    return f
+
+
+def _classify_recommendation_basis(decision: Optional[SchedulingDecision]) -> str:
+    if decision is None:
+        return "none"
+    if decision.algorithm == SchedulingAlgorithm.FIXED_TIME:
+        return "static_cyclic_timer"
+    if decision.algorithm == SchedulingAlgorithm.ROUND_ROBIN:
+        return "round_robin_schedule"
+    if decision.score_breakdown.get("is_density_based") == 0.0:
+        if decision.score_breakdown.get("has_sensed_observations") == 0.0:
+            return "unsensed_fallback"
+        return "confirmed_empty_idle_fallback"
+    return "demand_and_wait_scored"
 
 
 class VideoSignalBridge:
@@ -94,10 +131,13 @@ class VideoSignalBridge:
         self._algorithm = algorithm
         self._phase_plan = phase_plan or config.signal_control.phase_plan
         self._phases: List[PhaseDefinition] = config.signal_control.build_phases(self._phase_plan)
-        self._decision_interval = (
+        interval_raw = (
             adaptive_decision_interval_sec
             if adaptive_decision_interval_sec is not None
             else config.simulation.adaptive_decision_interval_sec
+        )
+        self._decision_interval = _validate_positive_finite(
+            interval_raw, "adaptive_decision_interval_sec"
         )
 
         self._density = DensityAnalyzer(config.density)
@@ -129,11 +169,56 @@ class VideoSignalBridge:
         self._starvation_log: List[Dict[str, Any]] = []
         self._steps: List[VideoSignalStep] = []
         self._latest_lane_states: Dict[str, Any] = {}
+        self._last_enriched_snap: Optional[IntersectionSnapshot] = None
 
     @property
     def latest_lane_states(self) -> Dict[str, Any]:
         """Return latest analyzed LaneState mapping (read-only copy)."""
         return dict(self._latest_lane_states)
+
+    def _issue_scheduler_decision(
+        self,
+        snapshot: IntersectionSnapshot,
+        ctrl_state: ControllerState,
+        ts_decision: float,
+    ) -> ControllerState:
+        decision = self._scheduler.select_phase(
+            snapshot,
+            self._phases,
+            ctrl_state.current_phase_id,
+            ts_decision,
+            history=self._sched_history,
+        )
+        self._last_decision = decision
+        phase_ids = [p.phase_id for p in self._phases]
+        if decision.selected_phase_id in phase_ids:
+            self._sched_history.round_robin_index = (
+                phase_ids.index(decision.selected_phase_id) + 1
+            ) % len(phase_ids)
+        self._sched_history.last_served_phase_id = decision.selected_phase_id
+        self._sched_history.recent_decisions.append(decision)
+        next_ctrl = self._controller.advance_to(ts_decision, recommendation=decision)
+        basis = _classify_recommendation_basis(decision)
+        self._decisions_log.append(
+            {
+                "timestamp_sec": round(ts_decision, 4),
+                "source_type": decision.source_type.value,
+                "metric_precision": decision.metric_precision.value,
+                "algorithm": decision.algorithm.value,
+                "recommendation_basis": basis,
+                "is_density_based": basis == "demand_and_wait_scored",
+                "selected_phase_id": decision.selected_phase_id,
+                "recommended_green_sec": round(decision.green_duration_sec, 4),
+                "priority_score": round(decision.priority_score, 6),
+                "starvation_override": decision.starvation_override,
+                "candidate_scores": {k: round(v, 6) for k, v in decision.candidate_scores.items()},
+                "reason": decision.reason,
+                "controller_state": next_ctrl.signal_state.value,
+                "active_phase_id": next_ctrl.current_phase_id,
+                "pending_phase_id": next_ctrl.pending_phase_id,
+            }
+        )
+        return next_ctrl
 
     def process_observations(
         self,
@@ -142,30 +227,76 @@ class VideoSignalBridge:
         timestamp_sec: float,
     ) -> VideoSignalStep:
         """Process one causal timestamp of video observations without future-frame lookahead."""
-        ts = float(timestamp_sec)
+        ts = _validate_non_negative_finite(timestamp_sec, "timestamp_sec")
         if self._last_ts is not None and ts < self._last_ts - 1e-9:
             raise ValueError(
                 f"Non-monotonic causal timestamp: got {ts:.4f}s < previous {self._last_ts:.4f}s"
             )
-        self._last_ts = ts
 
         obs_list = list(observations)
         for obs in obs_list:
+            if not isinstance(obs, LaneObservation):
+                raise ValueError(f"Expected LaneObservation instance, got {type(obs).__name__}")
             if obs.source_type != SourceType.VIDEO:
                 raise ValueError(
                     f"VideoSignalBridge requires VIDEO provenance, got {obs.source_type.value}"
                 )
+            if obs.metric_precision != MetricPrecision.ESTIMATED:
+                raise ValueError(
+                    f"VideoSignalBridge requires ESTIMATED metric_precision, got {obs.metric_precision.value}"
+                )
+            obs_ts = _validate_non_negative_finite(obs.timestamp_sec, f"observation({obs.lane_id}).timestamp_sec")
+            if obs_ts > ts + 1e-6:
+                raise ValueError(
+                    f"Future observation rejected for lane '{obs.lane_id}': "
+                    f"observation timestamp {obs_ts:.4f}s > step timestamp {ts:.4f}s"
+                )
 
-        # 1. Advance virtual FSM clock up to current causal timestamp first (never stale state)
-        ctrl_state: ControllerState = self._controller.advance_to(ts)
+        # Validation succeeded completely: now safe to commit causal clock and advance FSM.
+        self._last_ts = ts
 
-        # 2. Compute PCU density snapshot from current observations only
+        # 1. Handle any exact scheduled phase boundaries strictly inside (prev_ts, ts)
+        #    using ONLY prior causal snapshot `_last_enriched_snap` (zero future leakage),
+        #    settling YELLOW/ALL_RED into GREEN first, or evaluating scheduler BEFORE GREEN expires.
+        issued_now = False
+        if self._last_enriched_snap is not None:
+            while True:
+                b_ts = self._controller._next_scheduled_boundary_ts()
+                if b_ts is None or b_ts >= ts - 1e-9:
+                    break
+                if b_ts <= self._controller.get_state().current_timestamp_sec + 1e-9:
+                    break
+                self._controller._advance_clock_strictly_before_target(b_ts)
+                st_mid = self._controller.get_state()
+                if (
+                    st_mid.signal_state in {SignalLight.YELLOW, SignalLight.ALL_RED}
+                    and st_mid.pending_phase_id is not None
+                ):
+                    self._controller.settle_boundaries()
+                if self._controller.needs_scheduling_decision(SchedulingCadence.ON_PHASE_BOUNDARY):
+                    prior_snap = replace(self._last_enriched_snap, timestamp_sec=b_ts)
+                    self._issue_scheduler_decision(prior_snap, self._controller.get_state(), b_ts)
+                    issued_now = True
+                self._controller.settle_boundaries()
+
+        # 2. Advance virtual FSM clock up to current causal timestamp `ts` without firing boundary override yet
+        self._controller._advance_clock_strictly_before_target(ts)
+        st_pre = self._controller.get_state()
+        if (
+            st_pre.signal_state in {SignalLight.YELLOW, SignalLight.ALL_RED}
+            and st_pre.pending_phase_id is not None
+            and abs(st_pre.remaining_state_sec) <= 1e-9
+        ):
+            self._controller.settle_boundaries()
+        ctrl_state: ControllerState = self._controller.get_state()
+
+        # 3. Compute PCU density snapshot from current causal observations only
         dens: DensitySnapshot = self._density.analyze_observations(
             obs_list, elapsed_sec=max(ts, 1e-6)
         )
         self._latest_lane_states = dict(dens.lane_states)
 
-        # 3. Assemble standardized IntersectionSnapshot preserving VIDEO / ESTIMATED provenance
+        # 4. Assemble standardized IntersectionSnapshot preserving VIDEO / ESTIMATED provenance
         eligible_states = [
             st for st in dens.lane_states.values() if st.scheduling_eligible and st.observation_available
         ]
@@ -208,51 +339,25 @@ class VideoSignalBridge:
             blocked_phases=tuple(ctrl_state.blocked_phases),
         )
 
-        # 4. Evaluate starvation monitor on causal snapshot (handles unavailable lanes honestly)
+        # 5. Evaluate starvation monitor on causal snapshot (handles unavailable lanes honestly)
         starv_res = self._starvation.evaluate_snapshot(raw_snap)
         enriched_snap = starv_res.enriched_snapshot
+        self._last_enriched_snap = enriched_snap
 
-        # 5. Query scheduler strictly on deterministic cadence / FSM need (zero future lookahead)
-        need_fsm = self._controller.needs_scheduling_decision(self._cadence)
+        # 6. Query scheduler on true boundary need OR explicit adaptive checkpoint (never bypassing baseline cadence)
+        need_boundary = self._controller.needs_scheduling_decision(SchedulingCadence.ON_PHASE_BOUNDARY)
         adaptive_due = (
             self._cadence == SchedulingCadence.ADAPTIVE_INTERVAL
             and ts + 1e-9 >= self._next_decision_ts
         )
-        issued_now = False
-        if need_fsm or adaptive_due:
-            decision = self._scheduler.select_phase(
-                enriched_snap,
-                self._phases,
-                ctrl_state.current_phase_id,
-                ts,
-                history=self._sched_history,
-            )
-            self._last_decision = decision
+        if need_boundary or adaptive_due:
+            ctrl_state = self._issue_scheduler_decision(enriched_snap, ctrl_state, ts)
             issued_now = True
-            self._sched_history.last_served_phase_id = decision.selected_phase_id
-            self._sched_history.recent_decisions.append(decision)
             if adaptive_due:
                 while self._next_decision_ts <= ts + 1e-9:
                     self._next_decision_ts += self._decision_interval
-
-            ctrl_state = self._controller.advance_to(ts, recommendation=decision)
-            self._decisions_log.append(
-                {
-                    "timestamp_sec": round(ts, 4),
-                    "source_type": decision.source_type.value,
-                    "metric_precision": decision.metric_precision.value,
-                    "algorithm": decision.algorithm.value,
-                    "selected_phase_id": decision.selected_phase_id,
-                    "recommended_green_sec": round(decision.green_duration_sec, 4),
-                    "priority_score": round(decision.priority_score, 6),
-                    "starvation_override": decision.starvation_override,
-                    "candidate_scores": {k: round(v, 6) for k, v in decision.candidate_scores.items()},
-                    "reason": decision.reason,
-                    "controller_state": ctrl_state.signal_state.value,
-                    "active_phase_id": ctrl_state.current_phase_id,
-                    "pending_phase_id": ctrl_state.pending_phase_id,
-                }
-            )
+        else:
+            ctrl_state = self._controller.settle_boundaries()
 
         # 6. Collect incremental starvation & transition events at causal timestamp `ts`
         s_batch = self._starvation.get_event_batch_since(self._starv_cursor)
@@ -271,14 +376,18 @@ class VideoSignalBridge:
             new_trans.append(trec)
             self._transitions_log.append(trec)
 
+        elig_sensed_ids: List[str] = []
         elig_summary: Dict[str, Dict[str, Any]] = {}
         unavail_lanes: List[str] = []
+        app_lanes_map: Dict[str, List[Any]] = {}
         for lid, st in sorted(enriched_snap.lane_states.items()):
+            app_lanes_map.setdefault(st.approach, []).append(st)
             if not st.scheduling_eligible or not st.observation_available:
                 unavail_lanes.append(
                     f"{lid}({st.lane_role.value},obs={'avail' if st.observation_available else 'unavail'})"
                 )
                 continue
+            elig_sensed_ids.append(lid)
             elig_summary[lid] = {
                 "approach": st.approach,
                 "occupancy": st.current_occupancy_count,
@@ -293,6 +402,24 @@ class VideoSignalBridge:
                 "starvation_triggered": st.starvation_triggered,
             }
 
+        approach_status: Dict[str, str] = {}
+        for app in ("N", "S", "E", "W"):
+            lanes_for_app = app_lanes_map.get(app, [])
+            if not lanes_for_app:
+                approach_status[app] = "missing_from_roi"
+            else:
+                has_elig_avail = any(s.scheduling_eligible and s.observation_available for s in lanes_for_app)
+                if has_elig_avail:
+                    has_unavail_elig = any(s.scheduling_eligible and not s.observation_available for s in lanes_for_app)
+                    approach_status[app] = "partially_observed" if has_unavail_elig else "eligible_observed"
+                elif any(s.lane_role == LaneRole.OUTGOING for s in lanes_for_app):
+                    approach_status[app] = "outgoing_ineligible"
+                elif any(s.lane_role == LaneRole.MONITORING_ONLY for s in lanes_for_app):
+                    approach_status[app] = "monitoring_only_unavailable"
+                else:
+                    approach_status[app] = "unavailable"
+
+        rec_basis = _classify_recommendation_basis(self._last_decision)
         step = VideoSignalStep(
             timestamp_sec=round(ts, 4),
             source_type=SourceType.VIDEO.value,
@@ -304,9 +431,12 @@ class VideoSignalBridge:
             continuous_green_sec=round(ctrl_state.continuous_green_sec, 3),
             approach_lights={k: v.value for k, v in ctrl_state.approach_lights.items()},
             most_congested_eligible_lane=dens.most_congested_eligible_lane,
+            eligible_sensed_lanes=elig_sensed_ids,
             eligible_lanes_summary=elig_summary,
             unavailable_or_ineligible_lanes=unavail_lanes,
+            approach_sensing_status=approach_status,
             decision_issued_now=issued_now,
+            recommendation_basis=rec_basis,
             recommended_phase_id=self._last_decision.selected_phase_id if self._last_decision else None,
             recommended_green_sec=(
                 round(self._last_decision.green_duration_sec, 3) if self._last_decision else None
@@ -421,7 +551,17 @@ def annotate_virtual_signal_hud(frame: np.ndarray, step: VideoSignalStep) -> np.
         "all_red": (70, 70, 240),
     }.get(step.signal_state, (200, 210, 220))
 
-    rec_str = f"Rec:{step.recommended_phase_id}({step.recommended_green_sec or 0:.0f}s)" if step.recommended_phase_id else "Rec:none"
+    if step.recommended_phase_id:
+        tag = ""
+        if step.recommendation_basis == "unsensed_fallback":
+            tag = "[UNSENSED-FALLBACK]"
+        elif step.recommendation_basis == "confirmed_empty_idle_fallback":
+            tag = "[IDLE-EMPTY]"
+        elif step.recommendation_basis in {"static_cyclic_timer", "round_robin_schedule"}:
+            tag = "[CYCLIC]"
+        rec_str = f"Rec:{step.recommended_phase_id}({step.recommended_green_sec or 0:.0f}s){tag}"
+    else:
+        rec_str = "Rec:none"
     txt = (
         f"[OFFLINE DEMO] Virtual Signal: {step.signal_state.upper()} "
         f"({step.active_phase_id or 'ALL_RED'}, rem={step.remaining_state_sec:.1f}s) | "

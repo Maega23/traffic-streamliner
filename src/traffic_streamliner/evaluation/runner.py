@@ -62,6 +62,9 @@ class BenchmarkConfig:
     multi_scenarios: Tuple[NetworkScenario, ...]
     core_algorithms: Tuple[SchedulingAlgorithm, ...]
 
+    def __post_init__(self) -> None:
+        validate_benchmark_config(self)
+
 
 def _parse_finite_float(val: Any, name: str, *, min_exclusive: Optional[float] = None, bounds: Optional[Tuple[float, float]] = None) -> float:
     if isinstance(val, bool) or not isinstance(val, (int, float)):
@@ -74,6 +77,54 @@ def _parse_finite_float(val: Any, name: str, *, min_exclusive: Optional[float] =
     if bounds is not None and not (bounds[0] <= f <= bounds[1]):
         raise ConfigError(f"Benchmark config '{name}' must be within [{bounds[0]}, {bounds[1]}], got {f}")
     return f
+
+
+def validate_benchmark_config(cfg: BenchmarkConfig) -> BenchmarkConfig:
+    """Enforce identical benchmark config invariants across YAML load, CLI overrides, and direct construction."""
+    if not isinstance(cfg, BenchmarkConfig):
+        raise ConfigError(f"Expected BenchmarkConfig instance, got {type(cfg).__name__}")
+
+    duration = _parse_finite_float(cfg.duration_sec, "duration_sec", min_exclusive=0.0)
+    tick = _parse_finite_float(cfg.tick_dt_sec, "tick_dt_sec", min_exclusive=0.0)
+    adapt = _parse_finite_float(
+        cfg.adaptive_decision_interval_sec, "adaptive_decision_interval_sec", min_exclusive=0.0
+    )
+    if tick > duration + 1e-9:
+        raise ConfigError(f"tick_dt_sec ({tick}) cannot exceed duration_sec ({duration})")
+    if adapt > duration + 1e-9:
+        raise ConfigError(
+            f"adaptive_decision_interval_sec ({adapt}) cannot exceed duration_sec ({duration})"
+        )
+
+    if not isinstance(cfg.phase_plan, PhasePlanType):
+        raise ConfigError(f"Invalid phase_plan '{cfg.phase_plan}'")
+    _parse_finite_float(cfg.through_probability, "through_probability", bounds=(0.0, 1.0))
+
+    if not isinstance(cfg.seeds, (tuple, list)) or not cfg.seeds:
+        raise ConfigError("Benchmark config 'seeds' must be a non-empty sequence of integers")
+    seen_seeds: set[int] = set()
+    for item in cfg.seeds:
+        if isinstance(item, bool) or not isinstance(item, int) or item < 0:
+            raise ConfigError(f"Every seed must be a non-negative integer, got {item!r}")
+        if item in seen_seeds:
+            raise ConfigError(f"Duplicate seed {item} in benchmark config")
+        seen_seeds.add(item)
+
+    for key_name, items, enum_cls in (
+        ("single_scenarios", cfg.single_scenarios, ArrivalScenario),
+        ("multi_scenarios", cfg.multi_scenarios, NetworkScenario),
+        ("core_algorithms", cfg.core_algorithms, SchedulingAlgorithm),
+    ):
+        if not isinstance(items, (tuple, list)) or not items:
+            raise ConfigError(f"Benchmark config '{key_name}' must be a non-empty sequence")
+        seen_items: set[Any] = set()
+        for it in items:
+            if not isinstance(it, enum_cls):
+                raise ConfigError(f"Invalid {key_name} entry {it!r}: expected {enum_cls.__name__}")
+            if it in seen_items:
+                raise ConfigError(f"Duplicate {key_name} entry '{it.value}'")
+            seen_items.add(it)
+    return cfg
 
 
 def load_benchmark_config(path: Path) -> BenchmarkConfig:
@@ -301,7 +352,7 @@ class BenchmarkRunner:
         topology: Optional[NetworkTopology] = None,
     ) -> None:
         self._cfg = app_config
-        self._bench = bench_config
+        self._bench = validate_benchmark_config(bench_config)
         self._topology = topology or load_network_topology()
 
     def _run_single_cell(

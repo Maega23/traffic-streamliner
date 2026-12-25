@@ -105,8 +105,8 @@ Binary video files and `*.pt` model weights are excluded from Git. Download open
 
 | Local Target Path | License | Source & Notes |
 |---|---|---|
-| `data/samples/car-detection.mp4` | CC-BY-4.0 | Intel IoT DevKit sample (`768×432`, `12.50 FPS`, `377` frames) — overhead parking-aisle regression clip |
-| `data/samples/chiang_mai_intersection.ogv` | CC BY-SA 4.0 | Wikimedia Commons Chiang Mai intersection (`1920×1080`, `29.97 FPS`, `434` frames) — perspective signalized intersection paired with [configs/lanes_intersection_chiangmai.json](configs/lanes_intersection_chiangmai.json) |
+| `data/samples/car-detection.mp4` | CC-BY-4.0 | Intel IoT DevKit [`sample-videos`](https://github.com/intel-iot-devkit/sample-videos) (`768×432`, `12.50 FPS`, `377` frames) — overhead parking-aisle regression clip |
+| `data/samples/chiang_mai_intersection.ogv` | CC BY-SA 4.0 | **Amada44** via Wikimedia Commons ([source](https://commons.wikimedia.org/wiki/File:A_intersection_with_traffic_in_Chiang_Mai,_Thailand.ogv)) (`1920×1080`, `29.97 FPS`, `434` frames) — perspective signalized intersection paired with [configs/lanes_intersection_chiangmai.json](configs/lanes_intersection_chiangmai.json) |
 
 `yolov8n.pt` downloads automatically on the first Ultralytics CLI run if absent locally (the web dashboard itself does **not** load YOLO at startup).
 
@@ -153,9 +153,11 @@ Binary video files and `*.pt` model weights are excluded from Git. Download open
 | ![Single Intersection Dashboard](docs/images/dashboard_simulation_single.png) | ![2x2 Network Dashboard](docs/images/dashboard_simulation_network.png) |
 
 ### Multi-Seed Benchmark Analytics & Offline Video Detection Pipeline
-| Phase 12 Benchmark & Ablation Viewer | Offline Video Detection + Virtual Signal HUD (Chiang Mai, CC BY-SA 4.0) |
+| Phase 12 Benchmark & Ablation Viewer | Offline Video Detection + Virtual Signal HUD (**Amada44**, CC BY-SA 4.0) |
 |---|---|
 | ![Multi-Seed Benchmark View](docs/images/dashboard_benchmark_comparison.png) | ![Offline End-to-End Video HUD](docs/images/sample_chiangmai_e2e_hud.png) |
+
+*Screenshot attribution note:* [docs/images/sample_chiangmai_e2e_hud.png](docs/images/sample_chiangmai_e2e_hud.png) is a derivative still frame from *A intersection with traffic in Chiang Mai, Thailand.ogv* by **Amada44** ([Wikimedia Commons](https://commons.wikimedia.org/wiki/File:A_intersection_with_traffic_in_Chiang_Mai,_Thailand.ogv), [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)), modified by resizing to `640×360` and overlaying YOLOv8n detections, ByteTrack IDs, lane ROI polygons, PCU density stats, and the offline virtual signal HUD (shared under CC BY-SA 4.0).
 
 ---
 
@@ -233,6 +235,8 @@ traffic-streamliner/
 ## 13. Licensing Notice (Pending Maintainer Approval)
 
 No repository license file (`LICENSE`) has been committed yet; **maintainer approval is required before selecting a license and pushing to GitHub.** Note key upstream licensing obligations:
-- **Project Source Dependencies:** Flask / Werkzeug / Jinja2 / NumPy / Pandas / Matplotlib (BSD-3-Clause), PyYAML (MIT), Chart.js (MIT, bundled with `CHARTJS_LICENSE.md`), PyTorch (BSD-3-Clause), OpenCV (Apache 2.0).
-- **Important Ultralytics & Weight License Consideration:** `ultralytics` (`YOLOv8`) is distributed under **AGPL-3.0** unless an Ultralytics commercial enterprise license is obtained. If this repository is published publicly with active `ultralytics` integration, select an AGPL-3.0-compatible open-source license (such as **AGPL-3.0 / GPL-3.0**) OR isolate YOLO dependencies behind an optional plugin boundary before choosing a permissive license like MIT or Apache-2.0.
-- **Sample Media Attributions:** `car-detection.mp4` (`CC-BY-4.0`) and `chiang_mai_intersection.ogv` (`CC BY-SA 4.0`, shown in [docs/images/sample_chiangmai_e2e_hud.png](docs/images/sample_chiangmai_e2e_hud.png)) require attribution retention (and ShareAlike compliance for derivative media derived from the Chiang Mai clip).
+- **Core Backend, Simulation & Visualization Dependencies:** Flask, Werkzeug, Jinja2, NumPy, Pandas, Matplotlib, and PyTorch (`+cpu`) use BSD-3-Clause; PyYAML and Chart.js (bundled offline with `CHARTJS_LICENSE.md`) use MIT; OpenCV uses Apache-2.0.
+- **Important Ultralytics (`YOLOv8`) Copyleft Obligation:** `ultralytics` is distributed under **AGPL-3.0** unless a commercial Ultralytics Enterprise License is obtained. Because this project imports and executes `ultralytics` inside its vision pipeline and web-sample tooling, distributing the software or providing network-accessible interaction involving AGPL-3.0-integrated functionality triggers AGPL-3.0 copyleft requirements. Making `ultralytics` an optional dependency does **not** by itself resolve AGPL-3.0 obligations if the combined application still links with or depends on AGPL-3.0 code for its vision workflow; public release of this combined repository therefore requires choosing an AGPL-3.0-compatible license (e.g., **AGPL-3.0**), obtaining a commercial Ultralytics license, or fully separating and replacing the vision inference backend under a compatible license.
+- **Third-Party Sample Media & Derivative Screenshots:**
+  - `car-detection.mp4` (`CC-BY-4.0`, Intel IoT DevKit [`sample-videos`](https://github.com/intel-iot-devkit/sample-videos)) requires attribution retention.
+  - `chiang_mai_intersection.ogv` by **Amada44** ([Wikimedia Commons](https://commons.wikimedia.org/wiki/File:A_intersection_with_traffic_in_Chiang_Mai,_Thailand.ogv), [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)) requires attribution and **ShareAlike (CC BY-SA 4.0)** distribution for modified derivative media such as annotated frames ([docs/images/sample_chiangmai_e2e_hud.png](docs/images/sample_chiangmai_e2e_hud.png); modifications: `640×360` resize + YOLOv8n/ByteTrack/ROI/density/virtual-signal HUD overlays). See [data/samples/ATTRIBUTION.md](data/samples/ATTRIBUTION.md).

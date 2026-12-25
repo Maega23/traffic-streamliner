@@ -190,6 +190,7 @@ class RoundRobinScheduler(BaseScheduler):
                 "selected_index": float(selected_idx),
                 "skipped_empty_count": float(len(skipped_empty)),
                 "skipped_unavailable_count": float(len(skipped_unavailable)),
+                "is_density_based": 0.0,
             },
             input_metrics=build_input_metrics_map(demands),
             source_type=snapshot.source_type,

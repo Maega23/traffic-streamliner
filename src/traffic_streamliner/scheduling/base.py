@@ -376,9 +376,43 @@ def resolve_fallback_phase(
     current_phase_id: Optional[str],
     *,
     blocked_phases: Optional[AbstractSet[str]] = None,
+    demands: Optional[Sequence[PhaseDemand]] = None,
 ) -> PhaseDefinition:
-    """Return current_phase_id if valid & unblocked, else first unblocked phase (or phases[0])."""
+    """Select an unblocked fallback phase, preferring phases with sensed eligible incoming lanes.
+
+    Tier order among unblocked phases when `demands` is supplied:
+    1. Phases with `has_eligible_lanes and has_available_observation` (preferring `current_phase_id`).
+    2. Phases with `has_eligible_lanes` even if currently unavailable.
+    3. Any other unblocked phase (e.g., all phases lack eligible lanes).
+    4. `phases[0]` if every phase is blocked.
+    """
     blocked_set = blocked_phases or set()
+    if demands is not None:
+        demand_by_id = {d.phase_id: d for d in demands}
+        tier1 = [
+            p for p in phases
+            if p.phase_id not in blocked_set
+            and p.phase_id in demand_by_id
+            and demand_by_id[p.phase_id].has_eligible_lanes
+            and demand_by_id[p.phase_id].has_available_observation
+        ]
+        if tier1:
+            for p in tier1:
+                if p.phase_id == current_phase_id:
+                    return p
+            return tier1[0]
+        tier2 = [
+            p for p in phases
+            if p.phase_id not in blocked_set
+            and p.phase_id in demand_by_id
+            and demand_by_id[p.phase_id].has_eligible_lanes
+        ]
+        if tier2:
+            for p in tier2:
+                if p.phase_id == current_phase_id:
+                    return p
+            return tier2[0]
+
     if current_phase_id is not None and current_phase_id not in blocked_set:
         for phase in phases:
             if phase.phase_id == current_phase_id:
@@ -387,6 +421,14 @@ def resolve_fallback_phase(
         if phase.phase_id not in blocked_set:
             return phase
     return phases[0]
+
+
+def has_sensed_unblocked_observations(demands: Sequence[PhaseDemand]) -> bool:
+    """Return True if at least one unblocked phase has eligible available lane observations."""
+    return any(
+        (not d.is_blocked) and d.has_eligible_lanes and d.has_available_observation
+        for d in demands
+    )
 
 
 def build_input_metrics_map(demands: Sequence[PhaseDemand]) -> Dict[str, Dict[str, object]]:

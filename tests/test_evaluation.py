@@ -220,6 +220,43 @@ class TestEvaluationStatisticsAndRunner(unittest.TestCase):
         self.assertGreater(off_runs[0]["vehicles_exceeding_max_wait"], 0)
         self.assertGreater(off_runs[0]["pct_vehicles_exceeding_max_wait"], 0.0)
 
+    def test_benchmark_config_validation_on_direct_construction_and_cli_overrides(self) -> None:
+        from dataclasses import replace as dc_replace
+        import scripts.run_benchmark as cli_runner
+
+        valid = BenchmarkConfig(
+            duration_sec=30.0,
+            tick_dt_sec=0.5,
+            adaptive_decision_interval_sec=1.0,
+            phase_plan=PhasePlanType.FOUR_APPROACH,
+            through_probability=0.7,
+            seeds=(42, 101),
+            single_scenarios=(ArrivalScenario.BALANCED,),
+            multi_scenarios=(NetworkScenario.BALANCED,),
+            core_algorithms=(SchedulingAlgorithm.FIXED_TIME,),
+        )
+        # Direct construction or replace() must validate duplicate seeds and bad durations
+        with self.assertRaises(ConfigError):
+            BenchmarkConfig(
+                duration_sec=30.0,
+                tick_dt_sec=0.5,
+                adaptive_decision_interval_sec=1.0,
+                phase_plan=PhasePlanType.FOUR_APPROACH,
+                through_probability=0.7,
+                seeds=(42, 42),
+                single_scenarios=(ArrivalScenario.BALANCED,),
+                multi_scenarios=(NetworkScenario.BALANCED,),
+                core_algorithms=(SchedulingAlgorithm.FIXED_TIME,),
+            )
+        with self.assertRaises(ConfigError):
+            dc_replace(valid, duration_sec=0.0)
+        with self.assertRaises(ConfigError):
+            dc_replace(valid, duration_sec=float("nan"))
+
+        # CLI overrides with duplicate seeds or invalid duration must fail cleanly with exit code 1
+        self.assertEqual(cli_runner.main(["--seeds", "42", "42"]), 1)
+        self.assertEqual(cli_runner.main(["--duration", "0"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
