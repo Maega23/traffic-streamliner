@@ -40,12 +40,14 @@ All validation (`400`), missing-resource (`404`), lifecycle-conflict (`409`), si
 | `GET` | `/api/v1/runs/{run_id}/coordination-events` | Paginated `coordination_events` | `200`, `400`, `404` |
 | `GET` | `/api/v1/runs/{run_id}/links` | Network link definitions and paginated `link_observations` | `200`, `400`, `404` |
 | `GET` | `/api/v1/runs/{run_id}/vehicles` | Paginated `vehicle_records` + optional `?include_transfers=true` | `200`, `400`, `404` |
-| `GET` | `/api/v1/runs/{run_id}/export` | Download JSON/CSV (`format=json\|csv`, `dataset=summary\|observations\|vehicles\|transitions\|starvation\|coordination\|links`) | `200`, `400`, `404` |
+| `GET` | `/api/v1/runs/{run_id}/timeseries` | Full-horizon complete-timestamp time series (`max_points` `10..500`, coverage bounds, downsampling & video provenance guard) | `200`, `400`, `404` |
+| `GET` | `/api/v1/runs/{run_id}/export` | Full paginated JSON/CSV export (`format=json\|csv`, all 7 datasets, `total_records`, `truncated`, `arrival_trace_hash`, `X-Export-*` headers) | `200`, `400`, `404` |
 | `DELETE` | `/api/v1/runs/{run_id}` | Cascade-delete non-running historical run from SQLite | `200`, `404`, `409` |
 | `POST` | `/api/v1/comparisons` | Enqueue asynchronous identical-trace comparison + ablation job | `202`, `400`, `409`, `413` |
 | `GET` | `/api/v1/comparisons` | Paginated historical/active comparison jobs | `200`, `400` |
 | `GET` | `/api/v1/comparisons/{comparison_id}` | Retrieve comparison progress (`completed_members`/`total_members`/`progress_pct`) & member metrics | `200`, `404` |
 | `POST` | `/api/v1/comparisons/{comparison_id}/stop` | Stop an active comparison safely (`RUNNING -> STOPPED`) | `200`, `404`, `409` |
+| `GET` | `/api/v1/benchmarks/latest` | Retrieve pre-generated Phase 12 multi-seed statistical benchmark & ablation summary (`benchmark_summary.json`) | `200` |
 | `POST` | `/api/v1/video-runs` | Create `video_analysis` provenance session (`source_type=video`, `metric_precision=estimated`) | `201`, `400` |
 | `POST` | `/api/v1/video-runs/{run_id}/observations` | Persist verified CV lane observations (computing PCU/density when `vehicle_counts_by_type` provided) and mark run `COMPLETED` | `201`, `400`, `404`, `409` |
 | `GET` | `/api/v1/video-samples` | List pre-rendered Phase 3/4 sample PNG frames, ROI config summary, attribution, and CLI commands (no YOLO load) | `200` |

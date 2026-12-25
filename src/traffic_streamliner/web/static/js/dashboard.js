@@ -21,6 +21,7 @@
     liveHistory: [],
     poller: null,
     busyAction: false,
+    selectionSeq: 0,
   };
 
   function showGlobalError(msg) {
@@ -271,7 +272,7 @@
       `Conservation=${consOk === true ? "VERIFIED" : "PENDING/FALSE"} | Cursor gaps=${gaps}.`;
   }
 
-  function renderStageAndPanels(snap, starvRes, obsRes, linkObsRes, sigRes) {
+  function renderStageAndPanels(snap, starvRes, tsRes, sigRes) {
     const empty = document.getElementById("stage-empty");
     const singleWrap = document.getElementById("single-viz-container");
     const netWrap = document.getElementById("network-viz-container");
@@ -389,41 +390,45 @@
     }
 
     global.TrafficCharts.renderSimulationTelemetryCharts({
-      observations: (obsRes && obsRes.items) || [],
-      linkObservations: (linkObsRes && linkObsRes.observations && linkObsRes.observations.items) || [],
+      timeseries: tsRes,
       transitions: (sigRes && sigRes.transitions && sigRes.transitions.items) || [],
       runType: r.run_type,
       liveHistory: state.liveHistory,
     });
   }
 
-  async function refreshActiveRunAll(signal) {
-    if (!state.activeRunId) return;
+  async function refreshActiveRunAll(signal, expectedSeq) {
+    if (!state.activeRunId) return null;
     const rid = state.activeRunId;
-    const [runRow, snap, starvRes, obsRes, sigRes, linksRes] = await Promise.all([
+    const seq = expectedSeq !== undefined ? expectedSeq : state.selectionSeq;
+    const [runRow, snap, starvRes, tsRes, sigRes] = await Promise.all([
       api.getRun(rid, signal),
       api.getSnapshot(rid, signal),
       api.getStarvationEvents(rid, { limit: 100, offset: 0 }),
-      api.getObservations(rid, { limit: 500, offset: 0 }),
+      api.getTimeseries(rid, 180, signal),
       api.getSignals(rid, { limit: 200, offset: 0 }),
-      api.getLinks(rid, { limit: 500, offset: 0 }),
     ]);
+    // Ignore stale in-flight responses if user switched runs
+    if (seq !== state.selectionSeq || state.activeRunId !== rid) {
+      return null;
+    }
     state.activeRun = runRow;
     state.lastSnapshot = snap;
-    if (runRow.metrics) state.lastMetrics = runRow.metrics;
+    state.lastMetrics = runRow.metrics || null;
 
     syncTopbar();
     syncLifecycleButtons();
     renderOverview();
-    renderStageAndPanels(snap, starvRes, obsRes, linksRes, sigRes);
+    renderStageAndPanels(snap, starvRes, tsRes, sigRes);
     return runRow;
   }
 
   function ensureSimPolling() {
     if (state.poller && state.poller.isActive()) return;
+    const pollSeq = state.selectionSeq;
     state.poller = new api.SafePoller(async (signal) => {
-      if (!state.activeRunId) return false;
-      const runRow = await refreshActiveRunAll(signal);
+      if (!state.activeRunId || pollSeq !== state.selectionSeq) return false;
+      const runRow = await refreshActiveRunAll(signal, pollSeq);
       if (!runRow || runRow.status !== "RUNNING") {
         return false;
       }
@@ -434,10 +439,31 @@
 
   async function attachExistingRun(runId) {
     if (state.poller) state.poller.stop();
-    state.activeRunId = runId;
+    state.selectionSeq += 1;
+    const mySeq = state.selectionSeq;
+    // Clear stale UI/charts before loading the selected run
+    state.lastSnapshot = null;
+    state.lastMetrics = null;
     state.liveHistory = [];
+    global.TrafficCharts.clearCharts([
+      "chart-queue-time",
+      "chart-density-time",
+      "chart-arrivals-departures",
+      "chart-wait-throughput",
+      "chart-intersection-link",
+      "chart-starv-signal",
+    ]);
     try {
-      const r = await refreshActiveRunAll();
+      const candidate = await api.getRun(runId);
+      if (mySeq !== state.selectionSeq) return;
+      if (candidate.source_type === "video" || candidate.run_type === "video_analysis") {
+        switchSection("detection");
+        if (global.DetectionPanel) global.DetectionPanel.refreshVideoRuns(runId);
+        return;
+      }
+      state.activeRunId = runId;
+      state.activeRun = candidate;
+      const r = await refreshActiveRunAll(undefined, mySeq);
       if (r && r.status === "RUNNING") ensureSimPolling();
     } catch (err) {
       showGlobalError(err.message);

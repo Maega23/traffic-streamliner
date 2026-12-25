@@ -213,6 +213,8 @@
 
     getSnapshot: (runId, signal) => requestJson(`/runs/${encodeURIComponent(runId)}/snapshot`, { signal }).then((r) => r.data),
     getMetrics: (runId, signal) => requestJson(`/runs/${encodeURIComponent(runId)}/metrics`, { signal }).then((r) => r.data),
+    getTimeseries: (runId, maxPoints, signal) =>
+      requestJson(`/runs/${encodeURIComponent(runId)}/timeseries?max_points=${encodeURIComponent(maxPoints || 180)}`, { signal }).then((r) => r.data),
     getObservations: (runId, params) => {
       const qs = new URLSearchParams(params || {});
       return requestJson(`/runs/${encodeURIComponent(runId)}/observations?${qs.toString()}`).then((r) => r.data);
@@ -247,6 +249,7 @@
     },
     getComparison: (cid, signal) => requestJson(`/comparisons/${encodeURIComponent(cid)}`, { signal }).then((r) => r.data),
     stopComparison: (cid) => requestJson(`/comparisons/${encodeURIComponent(cid)}/stop`, { method: "POST" }).then((r) => r.data),
+    getLatestBenchmark: () => requestJson("/benchmarks/latest").then((r) => r.data),
 
     getVideoSamples: () => requestJson("/video-samples").then((r) => r.data),
     createVideoRun: (payload) => requestJson("/video-runs", { method: "POST", body: payload }).then((r) => r.data),

@@ -859,6 +859,191 @@ class TrafficRepository:
             offset=offset,
         )
 
+    def query_run_timeseries(
+        self,
+        run_id: str,
+        *,
+        max_points: int = 180,
+    ) -> Optional[Dict[str, Any]]:
+        """Aggregate complete timestamp-aligned time series over the full run horizon (no split timestamps)."""
+        cap = max(2, min(1000, int(max_points)))
+        with self._db.transaction(write=False) as conn:
+            run_row = conn.execute(
+                "SELECT run_id, run_type, source_type, metric_precision, duration_sec, current_sim_time_sec FROM simulation_runs WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+            if run_row is None:
+                return None
+
+            ts_rows = conn.execute(
+                "SELECT DISTINCT timestamp_sec FROM lane_observations WHERE run_id = ? ORDER BY timestamp_sec ASC",
+                (run_id,),
+            ).fetchall()
+            all_ts = [float(r["timestamp_sec"]) for r in ts_rows]
+            total_row_cnt = int(
+                conn.execute("SELECT COUNT(*) FROM lane_observations WHERE run_id = ?", (run_id,)).fetchone()[0]
+            )
+            total_ts = len(all_ts)
+
+            if total_ts <= cap:
+                sel_ts = all_ts
+            else:
+                step = (total_ts - 1) / (cap - 1)
+                sel_ts = [all_ts[round(i * step)] for i in range(cap)]
+                # Deduplicate preserving order (guaranteed to retain first & last)
+                sel_ts = list(dict.fromkeys(sel_ts))
+
+            by_ts: Dict[float, List[Dict[str, Any]]] = {t: [] for t in sel_ts}
+            series_keys_set: Set[str] = set()
+            is_single = run_row["run_type"] == "single_intersection"
+            is_video = run_row["source_type"] == "video"
+
+            if sel_ts:
+                placeholders = ",".join("?" for _ in sel_ts)
+                obs_rows = conn.execute(
+                    f"""
+                    SELECT timestamp_sec, intersection_id, lane_id, lane_role, scheduling_eligible,
+                           observation_available, occupancy_count, queued_count, overflow_count,
+                           cumulative_count, discharged_count, pcu_load, density_score,
+                           oldest_queued_wait_sec, avg_queued_wait_sec, aging_score
+                    FROM lane_observations
+                    WHERE run_id = ? AND timestamp_sec IN ({placeholders})
+                    ORDER BY timestamp_sec ASC, intersection_id ASC, lane_id ASC
+                    """,
+                    tuple([run_id] + sel_ts),
+                ).fetchall()
+                for r in obs_rows:
+                    d = _row_to_dict(r)
+                    ts_val = float(d["timestamp_sec"])
+                    key = str(d["lane_id"]) if (is_single or is_video) else f"{d['intersection_id']}:{d['lane_id']}"
+                    d["_series_key"] = key
+                    series_keys_set.add(key)
+                    if ts_val in by_ts:
+                        by_ts[ts_val].append(d)
+
+            ordered_keys = sorted(series_keys_set)
+            lane_series: Dict[str, Dict[str, List[Any]]] = {
+                k: {
+                    "occupancy": [],
+                    "queued": [],
+                    "overflow": [],
+                    "pcu": [],
+                    "density": [],
+                    "avg_wait": [],
+                    "oldest_wait": [],
+                    "available": [],
+                }
+                for k in ordered_keys
+            }
+            cum_arrivals_sum: Optional[List[Optional[int]]] = None if is_video else []
+            cum_departures_sum: Optional[List[Optional[int]]] = None if is_video else []
+            max_aging_scores: List[Optional[float]] = []
+            max_oldest_waits: List[Optional[float]] = []
+
+            for ts_val in sel_ts:
+                row_map = {d["_series_key"]: d for d in by_ts.get(ts_val, [])}
+                arr_total = 0
+                dep_total = 0
+                has_eligible_sim = False
+                max_age: Optional[float] = None
+                max_ow: Optional[float] = None
+
+                for k in ordered_keys:
+                    item = row_map.get(k)
+                    if item is None or not bool(item["observation_available"]):
+                        for arr_name in ("occupancy", "queued", "overflow", "pcu", "density", "avg_wait", "oldest_wait"):
+                            lane_series[k][arr_name].append(None)
+                        lane_series[k]["available"].append(False if item is not None else None)
+                    else:
+                        lane_series[k]["occupancy"].append(int(item["occupancy_count"]))
+                        lane_series[k]["queued"].append(int(item["queued_count"]))
+                        lane_series[k]["overflow"].append(int(item["overflow_count"]))
+                        lane_series[k]["pcu"].append(round(float(item["pcu_load"]), 4))
+                        lane_series[k]["density"].append(round(float(item["density_score"]), 4))
+                        lane_series[k]["avg_wait"].append(round(float(item["avg_queued_wait_sec"]), 4))
+                        ow = item["oldest_queued_wait_sec"]
+                        lane_series[k]["oldest_wait"].append(round(float(ow), 4) if ow is not None else None)
+                        lane_series[k]["available"].append(True)
+
+                        age_v = float(item["aging_score"])
+                        max_age = age_v if max_age is None else max(max_age, age_v)
+                        if ow is not None:
+                            ow_f = float(ow)
+                            max_ow = ow_f if max_ow is None else max(max_ow, ow_f)
+                        if not is_video and bool(item["scheduling_eligible"]):
+                            has_eligible_sim = True
+                            arr_total += int(item["cumulative_count"])
+                            dep_total += int(item["discharged_count"])
+
+                max_aging_scores.append(round(max_age, 4) if max_age is not None else None)
+                max_oldest_waits.append(round(max_ow, 4) if max_ow is not None else None)
+                if not is_video:
+                    cum_arrivals_sum.append(arr_total if has_eligible_sim else None)
+                    cum_departures_sum.append(dep_total if has_eligible_sim else None)
+
+            # Link time series across the selected or link-native timestamps
+            link_ts_rows = conn.execute(
+                "SELECT DISTINCT timestamp_sec FROM link_observations WHERE run_id = ? ORDER BY timestamp_sec ASC",
+                (run_id,),
+            ).fetchall()
+            all_link_ts = [float(r["timestamp_sec"]) for r in link_ts_rows]
+            if len(all_link_ts) <= cap:
+                sel_link_ts = all_link_ts
+            else:
+                step = (len(all_link_ts) - 1) / (cap - 1)
+                sel_link_ts = list(dict.fromkeys([all_link_ts[round(i * step)] for i in range(cap)]))
+
+            link_series: Dict[str, List[Optional[float]]] = {}
+            if sel_link_ts:
+                l_ph = ",".join("?" for _ in sel_link_ts)
+                l_rows = conn.execute(
+                    f"""
+                    SELECT timestamp_sec, link_id, occupancy_ratio
+                    FROM link_observations
+                    WHERE run_id = ? AND timestamp_sec IN ({l_ph})
+                    ORDER BY timestamp_sec ASC, link_id ASC
+                    """,
+                    tuple([run_id] + sel_link_ts),
+                ).fetchall()
+                l_by_ts: Dict[float, Dict[str, float]] = {t: {} for t in sel_link_ts}
+                l_ids: Set[str] = set()
+                for r in l_rows:
+                    t_val = float(r["timestamp_sec"])
+                    lid = str(r["link_id"])
+                    l_ids.add(lid)
+                    if t_val in l_by_ts:
+                        l_by_ts[t_val][lid] = round(float(r["occupancy_ratio"]), 4)
+                for lid in sorted(l_ids):
+                    link_series[lid] = [l_by_ts[t_val].get(lid) for t_val in sel_link_ts]
+
+            return {
+                "run_id": run_id,
+                "run_type": run_row["run_type"],
+                "source_type": run_row["source_type"],
+                "metric_precision": run_row["metric_precision"],
+                "total_observation_rows": total_row_cnt,
+                "total_timestamps": total_ts,
+                "returned_timestamps": len(sel_ts),
+                "downsampled": total_ts > len(sel_ts),
+                "coverage_start_sec": sel_ts[0] if sel_ts else None,
+                "coverage_end_sec": sel_ts[-1] if sel_ts else None,
+                "timestamps": sel_ts,
+                "lane_series": lane_series,
+                "max_aging_score": max_aging_scores,
+                "max_oldest_wait_sec": max_oldest_waits,
+                "cumulative_arrivals_sum": cum_arrivals_sum,
+                "cumulative_departures_sum": cum_departures_sum,
+                "cumulative_sum_note": (
+                    "Per-lane video cumulative track counts are not summed globally across lanes (ID switches/multi-lane overlap)."
+                    if is_video
+                    else "Summed over scheduling-eligible incoming lanes across complete timestamp groups."
+                ),
+                "link_timestamps": sel_link_ts,
+                "link_total_timestamps": len(all_link_ts),
+                "link_downsampled": len(all_link_ts) > len(sel_link_ts),
+                "link_series": link_series,
+            }
+
     def query_signal_transitions(
         self,
         run_id: str,

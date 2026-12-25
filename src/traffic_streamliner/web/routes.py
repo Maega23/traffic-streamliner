@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import json
+import math
 from pathlib import Path
 import re
-from typing import Any, Dict, List, Optional
-import json
+from typing import Any, Dict, List, Optional, Tuple
 from flask import Blueprint, Response, current_app, jsonify, render_template, request, send_file
 from werkzeug.exceptions import HTTPException, RequestEntityTooLarge
 
@@ -441,6 +442,56 @@ def get_vehicles(run_id: str) -> Response:
     return jsonify(payload)
 
 
+MAX_EXPORT_ROWS = 25000
+
+
+def _fetch_all_dataset_rows(repo: TrafficRepository, run_id: str, dataset: str, max_rows: int = MAX_EXPORT_ROWS) -> Tuple[List[Dict[str, Any]], int, bool]:
+    """Fetch complete paginated rows for any export dataset up to explicit `max_rows` limit."""
+    query_fn_map = {
+        "observations": repo.query_lane_observations,
+        "vehicles": lambda rid, limit, offset: repo.query_vehicles(rid, limit=limit, offset=offset),
+        "transitions": repo.query_signal_transitions,
+        "starvation": repo.query_starvation_events,
+        "coordination": repo.query_coordination_events,
+        "links": repo.query_link_observations,
+    }
+    fn = query_fn_map[dataset]
+    items: List[Dict[str, Any]] = []
+    offset = 0
+    total_available = 0
+    page_size = 500
+    while len(items) < max_rows:
+        take = min(page_size, max_rows - len(items))
+        res = fn(run_id, limit=take, offset=offset)
+        total_available = int(res["total"])
+        batch = res["items"]
+        if not batch:
+            break
+        items.extend(batch)
+        offset += len(batch)
+        if offset >= total_available:
+            break
+    truncated = total_available > len(items)
+    return items, total_available, truncated
+
+
+@api_v1.route("/runs/<run_id>/timeseries", methods=["GET"])
+def get_run_timeseries(run_id: str) -> Response:
+    """Return complete timestamp-aligned time-series data across the full run horizon."""
+    run_row = _require_run_exists(run_id)
+    raw_mp = request.args.get("max_points", "180")
+    try:
+        mp = int(raw_mp)
+    except ValueError as exc:
+        raise ApiValidationError("'max_points' must be an integer between 10 and 500", details={"field": "max_points"}) from exc
+    if mp < 10 or mp > 500:
+        raise ApiValidationError("'max_points' must be between 10 and 500", details={"field": "max_points"})
+    ts_payload = _repo().query_run_timeseries(run_row["run_id"], max_points=mp)
+    if ts_payload is None:
+        raise ApiNotFoundError(f"Run '{run_id}' not found")
+    return jsonify(ts_payload)
+
+
 @api_v1.route("/runs/<run_id>/export", methods=["GET"])
 def export_run(run_id: str) -> Response:
     run_row = _require_run_exists(run_id)
@@ -456,34 +507,6 @@ def export_run(run_id: str) -> Response:
     repo = _repo()
     filename = validate_safe_filename(f"{rid}_{dataset}", fmt)
 
-    if fmt == "json":
-        metrics = _manager().get_metrics(rid) if "metrics" in run_row else None
-        obs = repo.query_lane_observations(rid, limit=5000, offset=0)["items"]
-        payload = {
-            "export_format": "json",
-            "source_type": run_row["source_type"],
-            "metric_precision": run_row["metric_precision"],
-            "telemetry_complete": run_row.get("telemetry_complete", True),
-            "cursor_gaps_detected": run_row.get("cursor_gaps_detected", 0),
-            "units": {
-                "simulation_time": "sec",
-                "wait_time": "sec",
-                "throughput": "vpm",
-                "pcu": "passenger_car_units",
-            },
-            "waiting_metric_note": "Completed and unfinished/horizon-observed waiting times are reported separately.",
-            "run": run_row,
-            "metrics": metrics,
-            "observations_count": len(obs),
-            "observations": obs if dataset == "observations" else obs[:50],
-            "vehicles": repo.query_vehicles(rid, limit=5000, offset=0)["items"] if dataset == "vehicles" else None,
-            "transitions": repo.query_signal_transitions(rid, limit=5000, offset=0)["items"] if dataset == "transitions" else None,
-            "links": repo.query_link_observations(rid, limit=5000, offset=0)["items"] if dataset == "links" else None,
-        }
-        resp = jsonify(payload)
-        resp.headers["Content-Disposition"] = f'attachment; filename="{filename}"'
-        return resp
-
     if dataset == "summary":
         rows = [run_row["metrics"]["summary"]] if "metrics" in run_row else [
             {
@@ -493,26 +516,66 @@ def export_run(run_id: str) -> Response:
                 "scenario": run_row["scenario"],
                 "source_type": run_row["source_type"],
                 "metric_precision": run_row["metric_precision"],
+                "arrival_trace_hash": run_row.get("arrival_trace_hash"),
+                "telemetry_complete": run_row.get("telemetry_complete", True),
+                "cursor_gaps_detected": run_row.get("cursor_gaps_detected", 0),
             }
         ]
-    elif dataset == "observations":
-        rows = repo.query_lane_observations(rid, limit=5000, offset=0)["items"]
-    elif dataset == "vehicles":
-        rows = repo.query_vehicles(rid, limit=5000, offset=0)["items"]
-    elif dataset == "transitions":
-        rows = repo.query_signal_transitions(rid, limit=5000, offset=0)["items"]
-    elif dataset == "starvation":
-        rows = repo.query_starvation_events(rid, limit=5000, offset=0)["items"]
-    elif dataset == "coordination":
-        rows = repo.query_coordination_events(rid, limit=5000, offset=0)["items"]
+        total_records, exported_records, truncated = len(rows), len(rows), False
     else:
-        rows = repo.query_link_observations(rid, limit=5000, offset=0)["items"]
+        rows, total_records, truncated = _fetch_all_dataset_rows(repo, rid, dataset)
+        exported_records = len(rows)
+
+    export_headers = {
+        "Content-Disposition": f'attachment; filename="{filename}"',
+        "X-Export-Total-Records": str(total_records),
+        "X-Export-Exported-Records": str(exported_records),
+        "X-Export-Truncated": "true" if truncated else "false",
+    }
+
+    if fmt == "json":
+        metrics = _manager().get_metrics(rid) if "metrics" in run_row else None
+        payload: Dict[str, Any] = {
+            "export_format": "json",
+            "run_id": rid,
+            "dataset": dataset,
+            "source_type": run_row["source_type"],
+            "metric_precision": run_row["metric_precision"],
+            "arrival_trace_hash": run_row.get("arrival_trace_hash"),
+            "telemetry_complete": run_row.get("telemetry_complete", True),
+            "cursor_gaps_detected": run_row.get("cursor_gaps_detected", 0),
+            "total_records": total_records,
+            "exported_records": exported_records,
+            "truncated": truncated,
+            "max_export_rows": MAX_EXPORT_ROWS,
+            "units": {
+                "simulation_time": "sec",
+                "wait_time": "sec",
+                "throughput": "vpm",
+                "pcu": "passenger_car_units",
+            },
+            "waiting_metric_note": "Completed and unfinished/horizon-observed waiting times are reported separately.",
+            "run": run_row,
+            "metrics": metrics,
+            "records": rows,
+        }
+        if dataset != "summary":
+            payload[dataset] = rows
+        else:
+            obs_preview, obs_total, obs_trunc = _fetch_all_dataset_rows(repo, rid, "observations", max_rows=200)
+            payload["observations_count"] = obs_total
+            payload["observations"] = obs_preview
+            payload["observations_truncated_preview"] = obs_trunc
+        resp = jsonify(payload)
+        for hk, hv in export_headers.items():
+            resp.headers[hk] = hv
+        return resp
 
     csv_text = dicts_to_csv_string(rows)
     return Response(
         csv_text,
         mimetype="text/csv; charset=utf-8",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        headers=export_headers,
     )
 
 
@@ -557,6 +620,38 @@ def stop_comparison(comparison_id: str) -> Response:
     return jsonify(_manager().stop_comparison(cid))
 
 
+@api_v1.route("/benchmarks/latest", methods=["GET"])
+def get_latest_benchmark() -> Response:
+    """Return pre-generated Phase 12 multi-seed benchmark results if present on disk."""
+    root = _project_root_or_none()
+    if root is None:
+        return jsonify({"available": False, "notice": "Project root unavailable."})
+    summary_path = root / "data" / "benchmarks" / "phase12" / "benchmark_summary.json"
+    if not summary_path.is_file():
+        return jsonify(
+            {
+                "available": False,
+                "notice": "No Phase 12 multi-seed benchmark output found. Run scripts/run_benchmark.py to generate measured results.",
+            }
+        )
+    try:
+        data = json.loads(summary_path.read_text(encoding="utf-8"))
+    except Exception:
+        return jsonify({"available": False, "notice": "Benchmark summary file could not be parsed cleanly."})
+    return jsonify(
+        {
+            "available": True,
+            "generated_at_utc": data.get("generated_at_utc"),
+            "benchmark_config": data.get("benchmark_config"),
+            "total_runs": data.get("total_runs"),
+            "all_conservation_verified": data.get("all_conservation_verified"),
+            "trace_hashes": data.get("trace_hashes"),
+            "aggregated_summary": data.get("aggregated_summary", []),
+            "ablation_summary": data.get("ablation_summary", []),
+        }
+    )
+
+
 # ----------------------------------------------------------------------
 # Video-Analysis Provenance Persistence & Safe Sample Inspection
 # ----------------------------------------------------------------------
@@ -592,30 +687,57 @@ def get_video_samples() -> Response:
                                 "url": f"/api/v1/video-samples/image/{folder}/{p.name}",
                             }
                         )
-        roi_path = root / "configs" / "chiang_mai_rois.json"
+        roi_path = root / "configs" / "lanes_intersection_chiangmai.json"
         if roi_path.is_file():
             try:
                 raw_roi = json.loads(roi_path.read_text(encoding="utf-8"))
+                raw_lanes = raw_roi.get("lanes", {})
+                parsed_lanes: List[Dict[str, Any]] = []
+                if isinstance(raw_lanes, dict):
+                    for lid, ln in raw_lanes.items():
+                        role_val = str(ln.get("lane_role", ln.get("role", "incoming")))
+                        sched_el = bool(ln.get("scheduling_eligible", role_val == "incoming"))
+                        if role_val != "incoming":
+                            sched_el = False
+                        parsed_lanes.append(
+                            {
+                                "lane_id": str(lid),
+                                "approach": ln.get("approach"),
+                                "role": role_val,
+                                "scheduling_eligible": sched_el,
+                                "observation_available": bool(ln.get("observation_available", True)),
+                                "capacity_pcu": ln.get("capacity_pcu"),
+                            }
+                        )
+                elif isinstance(raw_lanes, list):
+                    for ln in raw_lanes:
+                        role_val = str(ln.get("lane_role", ln.get("role", "incoming")))
+                        sched_el = bool(ln.get("scheduling_eligible", role_val == "incoming"))
+                        if role_val != "incoming":
+                            sched_el = False
+                        parsed_lanes.append(
+                            {
+                                "lane_id": ln.get("lane_id"),
+                                "approach": ln.get("approach"),
+                                "role": role_val,
+                                "scheduling_eligible": sched_el,
+                                "observation_available": bool(ln.get("observation_available", True)),
+                                "capacity_pcu": ln.get("capacity_pcu"),
+                            }
+                        )
                 roi_summary = {
+                    "config_file": "configs/lanes_intersection_chiangmai.json",
+                    "description": raw_roi.get("description"),
                     "frame_width": raw_roi.get("frame_width"),
                     "frame_height": raw_roi.get("frame_height"),
-                    "anchor_point": raw_roi.get("anchor_point"),
-                    "lanes": [
-                        {
-                            "lane_id": ln.get("lane_id"),
-                            "approach": ln.get("approach"),
-                            "role": ln.get("role"),
-                            "scheduling_eligible": ln.get("role") == "incoming",
-                            "capacity_pcu": ln.get("capacity_pcu"),
-                        }
-                        for ln in raw_roi.get("lanes", [])
-                    ],
+                    "anchor_point": raw_roi.get("anchor_point", "bottom_center"),
+                    "lanes": parsed_lanes,
                 }
             except Exception:
                 roi_summary = {}
         attr_path = root / "data" / "samples" / "ATTRIBUTION.md"
         if attr_path.is_file():
-            attribution_summary = attr_path.read_text(encoding="utf-8")[:1500]
+            attribution_summary = attr_path.read_text(encoding="utf-8")[:2500]
 
     return jsonify(
         {
@@ -624,11 +746,22 @@ def get_video_samples() -> Response:
             "live_browser_inference_enabled": False,
             "notice": (
                 "Dashboard startup does not load YOLO model weights or perform browser-side video decoding. "
-                "View persisted VIDEO / ESTIMATED runs or import pre-computed lane observations generated by the CLI pipeline."
+                "View persisted VIDEO / ESTIMATED runs or import pre-computed lane observations exported by the CLI pipeline."
             ),
             "cli_commands": {
-                "vehicle_detection": ".\\.venv\\Scripts\\python.exe scripts/demo_detection.py",
-                "lane_density": ".\\.venv\\Scripts\\python.exe scripts/demo_lane_density.py",
+                "vehicle_detection": (
+                    ".\\.venv\\Scripts\\python.exe scripts\\demo_detection.py "
+                    "--source data\\samples\\car-detection.mp4 --save-frames-dir data\\outputs\\frames "
+                    "--save-video data\\outputs\\car-detection-annotated.mp4"
+                ),
+                "lane_density": (
+                    ".\\.venv\\Scripts\\python.exe scripts\\demo_lane_density.py "
+                    "--source data\\samples\\chiang_mai_intersection.ogv "
+                    "--lanes-config configs\\lanes_intersection_chiangmai.json "
+                    "--anchor bottom_center --save-frames-dir data\\outputs\\lane_frames "
+                    "--save-video data\\outputs\\chiang-mai-lane-density.mp4 "
+                    "--export-observations-json data\\outputs\\chiang_mai_observations.json"
+                ),
             },
             "frames": frames_list,
             "lane_frames": lane_frames_list,
@@ -703,6 +836,31 @@ def create_video_analysis_run() -> Response:
     return resp
 
 
+def _strict_non_neg_int(val: Any, name: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+        raise ValueError(f"'{name}' must be a non-negative integer (got {val!r})")
+    return val
+
+
+def _strict_finite_non_neg_float(val: Any, name: str, *, max_val: Optional[float] = None, positive: bool = False) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+        raise ValueError(f"'{name}' must be a finite number (got {val!r})")
+    num = float(val)
+    if positive and num <= 0.0:
+        raise ValueError(f"'{name}' must be > 0 (got {num})")
+    if not positive and num < 0.0:
+        raise ValueError(f"'{name}' must be >= 0 (got {num})")
+    if max_val is not None and num > max_val:
+        raise ValueError(f"'{name}' must be <= {max_val} (got {num})")
+    return num
+
+
+def _strict_bool(val: Any, name: str) -> bool:
+    if not isinstance(val, bool):
+        raise ValueError(f"'{name}' must be a boolean (got {val!r})")
+    return val
+
+
 @api_v1.route("/video-runs/<run_id>/observations", methods=["POST"])
 def ingest_video_observations(run_id: str) -> Response:
     """Persist verified video-derived LaneObservations strictly preserving VIDEO/ESTIMATED provenance."""
@@ -716,76 +874,153 @@ def ingest_video_observations(run_id: str) -> Response:
     parsed_states: List[Any] = []
     cfg_density = _cfg().density
     iid = validate_identifier(payload.get("intersection_id", "CAM_1"), "intersection_id")
+    allowed_approaches = {"N", "S", "E", "W", "UNKNOWN"}
     for idx, item in enumerate(payload["observations"]):
         if not isinstance(item, dict):
             raise ApiValidationError(f"observations[{idx}] must be an object")
-        src = str(item.get("source_type", "video"))
-        prec = str(item.get("metric_precision", "estimated"))
+        src = item.get("source_type", "video")
+        prec = item.get("metric_precision", "estimated")
         if src != "video" or prec != "estimated":
             raise ApiValidationError("Video observations must declare source_type='video' and metric_precision='estimated'")
         try:
-            raw_counts = item.get("vehicle_counts_by_type", {}) or {}
+            lane_id = str(item["lane_id"]).strip()
+            if not lane_id:
+                raise ValueError("'lane_id' must be non-empty")
+            approach = str(item.get("approach", "UNKNOWN")).strip().upper()
+            if approach not in allowed_approaches:
+                raise ValueError(f"'approach' must be one of {sorted(allowed_approaches)}")
+
+            ts_sec = _strict_finite_non_neg_float(item["timestamp_sec"], "timestamp_sec")
+            obs_avail = _strict_bool(item.get("observation_available", True), "observation_available")
+            role = LaneRole(str(item.get("lane_role", "incoming")).strip().lower())
+            sched_el_raw = item.get("scheduling_eligible", role == LaneRole.INCOMING)
+            sched_el = _strict_bool(sched_el_raw, "scheduling_eligible")
+            if role != LaneRole.INCOMING:
+                sched_el = False
+            starv_trig = _strict_bool(item.get("starvation_triggered", False), "starvation_triggered")
+
+            raw_counts = item.get("vehicle_counts_by_type", {})
+            if raw_counts is None:
+                raw_counts = {}
             if not isinstance(raw_counts, dict):
-                raise ValueError("vehicle_counts_by_type must be a dict")
+                raise ValueError("'vehicle_counts_by_type' must be an object")
             v_counts: Dict[VehicleType, int] = {}
             for k, v in raw_counts.items():
-                v_counts[VehicleType(str(k).lower())] = max(0, int(v))
+                vt = VehicleType(str(k).strip().lower())
+                v_counts[vt] = _strict_non_neg_int(v, f"vehicle_counts_by_type.{k}")
 
-            occ_cnt = int(item.get("occupancy_count", sum(v_counts.values())))
-            q_cnt = int(item.get("queued_count", 0))
-            cap_pcu = float(item.get("capacity_pcu", cfg_density.default_lane_capacity_pcu))
-            if cap_pcu <= 0.0:
-                raise ValueError("capacity_pcu must be > 0")
+            cap_pcu = _strict_finite_non_neg_float(
+                item.get("capacity_pcu", cfg_density.default_lane_capacity_pcu),
+                "capacity_pcu",
+                positive=True,
+            )
 
-            if "pcu_load" in item and item["pcu_load"] is not None:
-                pcu_load = float(item["pcu_load"])
-            elif v_counts:
-                pcu_load = sum(cnt * cfg_density.pcu_weights.get(vt.value, 1.0) for vt, cnt in v_counts.items())
-            else:
-                pcu_load = float(occ_cnt)
-            queued_pcu = float(item.get("queued_pcu", min(pcu_load, float(q_cnt))))
-            density = float(item["density_score"]) if item.get("density_score") is not None else (pcu_load / cap_pcu)
-            if density < cfg_density.low_max:
+            if not obs_avail:
+                occ_cnt = _strict_non_neg_int(item.get("occupancy_count", 0), "occupancy_count")
+                q_cnt = _strict_non_neg_int(item.get("queued_count", 0), "queued_count")
+                cum_cnt = _strict_non_neg_int(item.get("cumulative_count", 0), "cumulative_count")
+                dis_cnt = _strict_non_neg_int(item.get("discharged_count", 0), "discharged_count")
+                if q_cnt > occ_cnt:
+                    raise ValueError("'queued_count' cannot exceed 'occupancy_count'")
+                pcu_load = 0.0
+                queued_pcu = 0.0
+                density = 0.0
                 cong = CongestionLevel.LOW
-            elif density < cfg_density.moderate_max:
-                cong = CongestionLevel.MODERATE
+                est_wait = 0.0
+                est_max_wait = None
+                aging = 0.0
+                tp_vpm = 0.0
+                starv_trig = False
             else:
-                cong = CongestionLevel.HIGH
-            if item.get("congestion_level"):
-                cong = CongestionLevel(str(item["congestion_level"]).lower())
+                default_occ = sum(v_counts.values()) if v_counts else 0
+                occ_cnt = _strict_non_neg_int(item.get("occupancy_count", default_occ), "occupancy_count")
+                q_cnt = _strict_non_neg_int(item.get("queued_count", 0), "queued_count")
+                cum_cnt = _strict_non_neg_int(item.get("cumulative_count", 0), "cumulative_count")
+                dis_cnt = _strict_non_neg_int(item.get("discharged_count", 0), "discharged_count")
+                if q_cnt > occ_cnt:
+                    raise ValueError("'queued_count' cannot exceed 'occupancy_count'")
+                if v_counts and sum(v_counts.values()) > occ_cnt:
+                    raise ValueError("sum of 'vehicle_counts_by_type' cannot exceed 'occupancy_count'")
+
+                derived_pcu = (
+                    sum(cnt * cfg_density.pcu_weights.get(vt.value, 1.0) for vt, cnt in v_counts.items())
+                    if v_counts
+                    else float(occ_cnt)
+                )
+                if item.get("pcu_load") is not None:
+                    pcu_load = _strict_finite_non_neg_float(item["pcu_load"], "pcu_load")
+                    if v_counts and abs(pcu_load - derived_pcu) > 0.5:
+                        raise ValueError(
+                            f"'pcu_load' ({pcu_load}) disagrees with weighted 'vehicle_counts_by_type' ({derived_pcu:.2f})"
+                        )
+                else:
+                    pcu_load = derived_pcu
+
+                if item.get("queued_pcu") is not None:
+                    queued_pcu = _strict_finite_non_neg_float(item["queued_pcu"], "queued_pcu")
+                    if queued_pcu > pcu_load + 1e-4:
+                        raise ValueError("'queued_pcu' cannot exceed 'pcu_load'")
+                else:
+                    queued_pcu = min(pcu_load, float(q_cnt))
+
+                computed_density = pcu_load / cap_pcu
+                if item.get("density_score") is not None:
+                    density = _strict_finite_non_neg_float(item["density_score"], "density_score")
+                    if abs(density - computed_density) > 0.05:
+                        raise ValueError(
+                            f"'density_score' ({density}) inconsistent with pcu_load/capacity_pcu ({computed_density:.4f})"
+                        )
+                else:
+                    density = computed_density
+
+                if density < cfg_density.low_max:
+                    expected_cong = CongestionLevel.LOW
+                elif density < cfg_density.moderate_max:
+                    expected_cong = CongestionLevel.MODERATE
+                else:
+                    expected_cong = CongestionLevel.HIGH
+                if item.get("congestion_level") is not None:
+                    cong = CongestionLevel(str(item["congestion_level"]).strip().lower())
+                    if cong != expected_cong:
+                        raise ValueError(
+                            f"'congestion_level' ({cong.value}) disagrees with threshold for density={density:.4f} ({expected_cong.value})"
+                        )
+                else:
+                    cong = expected_cong
+
+                est_wait = _strict_finite_non_neg_float(item.get("estimated_wait_sec", 0.0), "estimated_wait_sec")
+                est_max_wait = (
+                    _strict_finite_non_neg_float(item["estimated_max_queued_wait_sec"], "estimated_max_queued_wait_sec")
+                    if item.get("estimated_max_queued_wait_sec") is not None
+                    else None
+                )
+                aging = _strict_finite_non_neg_float(item.get("aging_score", 0.0), "aging_score", max_val=1.0)
+                tp_vpm = _strict_finite_non_neg_float(item.get("throughput_vpm", 0.0), "throughput_vpm")
 
             obs = LaneState(
-                lane_id=str(item["lane_id"]),
-                approach=str(item.get("approach", "UNKNOWN")),
-                timestamp_sec=float(item["timestamp_sec"]),
+                lane_id=lane_id,
+                approach=approach,
+                timestamp_sec=ts_sec,
                 source_type=SourceType.VIDEO,
                 metric_precision=MetricPrecision.ESTIMATED,
                 current_occupancy_count=occ_cnt,
                 queued_count=q_cnt,
-                cumulative_count=int(item.get("cumulative_count", 0)),
-                discharged_count=int(item.get("discharged_count", 0)),
+                cumulative_count=cum_cnt,
+                discharged_count=dis_cnt,
                 vehicle_counts_by_type=v_counts,
                 pcu_load=round(pcu_load, 4),
                 queued_pcu=round(queued_pcu, 4),
                 density_score=round(density, 4),
                 congestion_level=cong,
-                queued_wait_time_sec=float(item.get("estimated_wait_sec", 0.0)),
-                aging_score=float(item.get("aging_score", 0.0)),
-                starvation_triggered=bool(item.get("starvation_triggered", False)),
-                throughput_vpm=float(item.get("throughput_vpm", 0.0)),
-                estimated_max_queued_wait_sec=(
-                    float(item["estimated_max_queued_wait_sec"])
-                    if item.get("estimated_max_queued_wait_sec") is not None
-                    else None
-                ),
-                oldest_queued_wait_sec=(
-                    float(item["estimated_max_queued_wait_sec"])
-                    if item.get("estimated_max_queued_wait_sec") is not None
-                    else None
-                ),
-                lane_role=LaneRole(str(item.get("lane_role", "incoming"))),
-                scheduling_eligible=bool(item.get("scheduling_eligible", True)),
-                observation_available=bool(item.get("observation_available", True)),
+                queued_wait_time_sec=est_wait,
+                aging_score=aging,
+                starvation_triggered=starv_trig,
+                throughput_vpm=tp_vpm,
+                estimated_max_queued_wait_sec=est_max_wait,
+                oldest_queued_wait_sec=est_max_wait,
+                lane_role=role,
+                scheduling_eligible=sched_el,
+                observation_available=obs_avail,
             )
         except (KeyError, ValueError, TypeError) as exc:
             raise ApiValidationError(f"Invalid video observation at index {idx}: {exc}") from exc

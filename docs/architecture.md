@@ -53,7 +53,11 @@
 ## 8. Phase 11 Frontend Analytics Dashboard (`web/templates/`, `web/static/`)
 - **Framework-Free Local UI:** HTML5, CSS3, bundled offline Chart.js v4.4.7 (`vendor/chart.umd.min.js`), SVG interactive Single (`I1`) and Multi-Intersection (`I1`–`I4`) network visualizers, and 8 modular JS scripts (`api.js`, `charts.js`, `simulation.js`, `network.js`, `comparison.js`, `history.js`, `detection.js`, `dashboard.js`). All visual traffic/queue dynamics reflect backend telemetry cleanly with zero frontend scheduling calculations or unsafe raw `innerHTML` injection. Refer to [frontend_guide.md](frontend_guide.md).
 
-## 9. Control Pipeline Data Flow (Coordination Before Scheduling)
+## 9. Phase 12 Benchmarking & Statistical Evaluation (`evaluation/`, `scripts/run_benchmark.py`)
+- Executes directly against `SingleIntersectionSimulator` and `MultiIntersectionSimulator` using shared trace hashes (`arrival_trace_hash`) and identical physical constraints (`physical_constraints_hash`) across seeds `42`, `101`, and `2026`, completely independent of Flask/SQLite/browser polling.
+- Computes mean, sample SD, qualified 95% Student-$t$ intervals, paired identical-seed differences vs `fixed_time` (omitting `%` when baseline mean `<= 1e-9`), and six ablation variants. Exports raw/aggregated CSV/JSON + PNG plots consumed read-only by `GET /api/v1/benchmarks/latest`. Refer to [benchmarking_and_methodology.md](benchmarking_and_methodology.md).
+
+## 10. Control Pipeline Data Flow (Coordination Before Scheduling)
 
 ```mermaid
 flowchart LR

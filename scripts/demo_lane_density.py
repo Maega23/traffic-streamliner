@@ -8,9 +8,10 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import replace
+import json
 from pathlib import Path
 import sys
-from typing import Optional, Union
+from typing import Any, Dict, List, Optional, Union
 
 import cv2
 
@@ -79,6 +80,11 @@ def main() -> int:
         default=None,
         help="Optional directory to save representative annotated PNG frames.",
     )
+    parser.add_argument(
+        "--export-observations-json",
+        default=None,
+        help="Optional path to export frame-by-frame VIDEO/ESTIMATED observations JSON compatible with the dashboard importer.",
+    )
     args = parser.parse_args()
 
     config = load_config(Path(args.config))
@@ -107,6 +113,7 @@ def main() -> int:
     last_snapshot = None
     last_analysis = None
     saved_frames = 0
+    exported_observations: List[Dict[str, Any]] = []
 
     try:
         with VideoPipeline(_parse_source(args.source), vision_cfg, detector) as pipeline:
@@ -132,6 +139,41 @@ def main() -> int:
                 )
                 last_analysis = analysis
                 last_snapshot = snap
+
+                if args.export_observations_json is not None:
+                    for lid, st in sorted(snap.lane_states.items()):
+                        lane_def = roi_cfg.lanes.get(lid)
+                        exported_observations.append(
+                            {
+                                "lane_id": st.lane_id,
+                                "approach": st.approach,
+                                "timestamp_sec": round(st.timestamp_sec, 4),
+                                "source_type": "video",
+                                "metric_precision": "estimated",
+                                "observation_available": bool(st.observation_available),
+                                "lane_role": st.lane_role.value,
+                                "scheduling_eligible": bool(st.scheduling_eligible),
+                                "occupancy_count": int(st.current_occupancy_count),
+                                "queued_count": int(st.queued_count),
+                                "cumulative_count": int(st.cumulative_count),
+                                "discharged_count": int(st.discharged_count),
+                                "vehicle_counts_by_type": {vt.value: int(cnt) for vt, cnt in st.vehicle_counts_by_type.items()},
+                                "pcu_load": round(st.pcu_load, 4),
+                                "queued_pcu": round(st.queued_pcu, 4),
+                                "capacity_pcu": float(lane_def.capacity_pcu) if lane_def else config.density.default_lane_capacity_pcu,
+                                "density_score": round(st.density_score, 4),
+                                "congestion_level": st.congestion_level.value,
+                                "estimated_wait_sec": round(st.queued_wait_time_sec, 4),
+                                "estimated_max_queued_wait_sec": (
+                                    round(st.estimated_max_queued_wait_sec, 4)
+                                    if st.estimated_max_queued_wait_sec is not None
+                                    else None
+                                ),
+                                "aging_score": round(st.aging_score, 6),
+                                "starvation_triggered": bool(st.starvation_triggered),
+                                "throughput_vpm": round(st.throughput_vpm, 4),
+                            }
+                        )
 
                 annotated = annotate_lane_analysis(
                     packet.annotated_frame,
@@ -210,6 +252,24 @@ def main() -> int:
                 f"level={st.congestion_level.value}), est_wait={st.queued_wait_time_sec:.2f}s, "
                 f"throughput={st.throughput_vpm:.1f} vpm"
             )
+
+    if args.export_observations_json is not None:
+        exp_path = Path(args.export_observations_json)
+        exp_path.parent.mkdir(parents=True, exist_ok=True)
+        exp_payload = {
+            "source_type": "video",
+            "metric_precision": "estimated",
+            "intersection_id": "CAM_VIDEO_CLI",
+            "source_label": summary.source_label,
+            "unique_track_ids_observed": summary.unique_track_ids_observed,
+            "note": (
+                "Per-lane cumulative_count reflects tracking-ID observations per ROI and must NOT be summed "
+                "across lanes to obtain global unique physical vehicles."
+            ),
+            "observations": exported_observations,
+        }
+        exp_path.write_text(json.dumps(exp_payload, indent=2), encoding="utf-8")
+        print(f"\nExported {len(exported_observations)} VIDEO/ESTIMATED observations to {exp_path}")
     return 0
 
 

@@ -20,10 +20,15 @@ The Traffic Streamliner web dashboard (`http://127.0.0.1:5000/`) is a modular, l
 - **No Frontend Scheduling:** All phase transitions, signal countdowns, starvation aging, blockage checks, and green-wave bonuses come verbatim from the Python simulation/control backend.
 - **Provenance Separation:** Simulator outputs always display `SIMULATION / MEASURED`; CV outputs always display `VIDEO / ESTIMATED`. Live dashboard startup does **not** download or initialize YOLOv8 weights.
 
-## 3. Startup & Browser Support
+## 3. Startup, CLI Sample Regeneration & Browser Support
 ```powershell
 .\.venv\Scripts\python.exe app.py --serve --host 127.0.0.1 --port 5000
 ```
+- **Regenerating Ignored Video Sample Outputs After Clone:** Because binary videos (`*.mp4`, `*.ogv`) and weights (`*.pt`) are excluded from Git, download the openly licensed samples listed in [data/samples/ATTRIBUTION.md](../data/samples/ATTRIBUTION.md) (and `yolov8n.pt` via Ultralytics on first CLI run) and execute:
+  ```powershell
+  .\.venv\Scripts\python.exe scripts\demo_detection.py --source data\samples\car-detection.mp4 --save-frames-dir data\outputs\frames --save-video data\outputs\car-detection-annotated.mp4
+  .\.venv\Scripts\python.exe scripts\demo_lane_density.py --source data\samples\chiang_mai_intersection.ogv --lanes-config configs\lanes_intersection_chiangmai.json --anchor bottom_center --save-frames-dir data\outputs\lane_frames --save-video data\outputs\chiang-mai-lane-density.mp4 --export-observations-json data\outputs\chiang_mai_observations.json
+  ```
 - Open `http://127.0.0.1:5000/` in any modern Chromium (Edge/Chrome), Firefox, or Safari browser (ES6+, CSS Grid, SVG, Canvas).
 - Tested on `1366×900` desktop and `390×844` mobile viewports with zero console errors or horizontal overflow.
 - **Deployment Security Note:** Designed strictly for localhost research/demonstration; add reverse-proxy authentication, HTTPS/TLS, and CORS restrictions before exposing over a network.

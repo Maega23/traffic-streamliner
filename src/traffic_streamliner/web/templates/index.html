@@ -475,7 +475,7 @@
                   <div class="table-scroll">
                     <table class="data-table compact">
                       <thead>
-                        <tr><th>Lane</th><th>Approach</th><th>Role</th><th>Eligible</th><th>Capacity (PCU)</th></tr>
+                        <tr><th>Lane</th><th>Approach</th><th>Role</th><th>Eligible</th><th>Obs. Avail</th><th>Capacity (PCU)</th></tr>
                       </thead>
                       <tbody id="det-roi-tbody"></tbody>
                     </table>
@@ -500,7 +500,16 @@
               </div>
 
               <div id="det-run-detail" class="hidden">
-                <div class="chart-box-sm"><canvas id="chart-video-density" aria-label="Video lane density over time"></canvas></div>
+                <div class="charts-grid two-col">
+                  <div class="chart-card">
+                    <h5>Video Estimated Density <span class="unit">(PCU/Cap)</span></h5>
+                    <div class="chart-box-sm"><canvas id="chart-video-density" aria-label="Video lane density over time"></canvas></div>
+                  </div>
+                  <div class="chart-card">
+                    <h5>Per-Lane Occupancy &amp; PCU <span class="unit">(No Global ID Sum)</span></h5>
+                    <div class="chart-box-sm"><canvas id="chart-video-counts" aria-label="Video lane occupancy over time"></canvas></div>
+                  </div>
+                </div>
                 <div class="table-scroll max-h-220">
                   <table class="data-table compact">
                     <thead>
@@ -534,8 +543,8 @@
                     </div>
                   </div>
                   <div class="form-field">
-                    <label for="det-json-input">JSON Observations Array (must declare <code>source_type="video"</code>, <code>metric_precision="estimated"</code>)</label>
-                    <textarea id="det-json-input" rows="5" placeholder='[{"lane_id":"EAST_IN","approach":"E","timestamp_sec":1.0,"source_type":"video","metric_precision":"estimated","occupancy_count":3,"queued_count":1,"pcu_load":3.5,"capacity_pcu":12.0,"estimated_wait_sec":4.2,"lane_role":"incoming"}]'></textarea>
+                    <label for="det-json-input">JSON Observations Array or CLI Export Object (must declare <code>source_type="video"</code>, <code>metric_precision="estimated"</code>)</label>
+                    <textarea id="det-json-input" rows="5" placeholder='[{"lane_id":"EAST_IN","approach":"E","timestamp_sec":1.0,"source_type":"video","metric_precision":"estimated","occupancy_count":3,"queued_count":1,"pcu_load":3.5,"capacity_pcu":8.0,"estimated_wait_sec":4.2,"lane_role":"incoming","observation_available":true}]'></textarea>
                   </div>
                   <div id="det-import-error" class="inline-error hidden"></div>
                   <button type="submit" class="btn btn-primary btn-sm" id="btn-import-video-obs">Persist Verified Video Observations</button>
@@ -634,6 +643,7 @@
                 <h4>Comparison Charts &amp; Results</h4>
                 <span class="muted-text small-note">Best per-metric value highlighted neutrally; verify across seeds before generalizing.</span>
               </div>
+              <div id="cmp-loaded-context" class="info-callout hidden"></div>
               <div id="cmp-failed-warning" class="inline-warning hidden"></div>
               <div id="cmp-empty" class="empty-inline">Start a new comparison or select an existing comparison run to inspect side-by-side results.</div>
               <div id="cmp-results-wrap" class="hidden">
@@ -644,7 +654,7 @@
                     <p class="chart-fallback hidden" data-fallback-for="chart-cmp-wait"></p>
                   </div>
                   <div class="chart-card">
-                    <h5>Throughput &amp; Exits / Departures <span class="unit">(Higher is Better ↑)</span></h5>
+                    <h5>Throughput (vpm) &amp; Departures / Exits <span class="unit">(Dual Axes — Higher is Better ↑)</span></h5>
                     <div class="chart-box"><canvas id="chart-cmp-throughput"></canvas></div>
                     <p class="chart-fallback hidden" data-fallback-for="chart-cmp-throughput"></p>
                   </div>
@@ -675,6 +685,53 @@
               </div>
             </article>
           </div>
+
+          <!-- Multi-Seed Benchmark Results (Phase 12) -->
+          <article class="card" id="cmp-benchmark-card">
+            <div class="card-header">
+              <div>
+                <h4>Phase 12 Multi-Seed Statistical Benchmark &amp; Ablation Study</h4>
+                <p class="muted-text small-note" id="bench-subtitle">Loading pre-computed multi-seed benchmark results…</p>
+              </div>
+              <div class="btn-row">
+                <select id="bench-mode-select" aria-label="Benchmark Mode">
+                  <option value="single_intersection">Single Intersection</option>
+                  <option value="multi_intersection" selected>Multi-Intersection (2×2)</option>
+                </select>
+                <select id="bench-scenario-select" aria-label="Benchmark Scenario"></select>
+              </div>
+            </div>
+            <div id="bench-empty" class="empty-inline">
+              No Phase 12 multi-seed benchmark output found. Run <code>scripts/run_benchmark.py</code> to generate statistical results.
+            </div>
+            <div id="bench-content" class="hidden">
+              <div class="chart-card">
+                <h5>Observed Wait Time (sec, Mean across seeds) &amp; Throughput (vpm, Right Axis)</h5>
+                <div class="chart-box"><canvas id="chart-bench-multiseed"></canvas></div>
+                <p class="chart-fallback hidden" data-fallback-for="chart-bench-multiseed"></p>
+              </div>
+              <div class="table-scroll">
+                <table class="data-table compact">
+                  <thead>
+                    <tr>
+                      <th>Variant</th>
+                      <th>Group</th>
+                      <th>Seeds</th>
+                      <th>Obs Wait Mean ± SD (↓ s)</th>
+                      <th>% vs Fixed-Time</th>
+                      <th>Comp Wait Mean ± SD (↓ s)</th>
+                      <th>Throughput (↑ vpm)</th>
+                      <th>Norm. Fairness (↑)</th>
+                      <th>Starv</th>
+                      <th>Spillback Mv·s (↓)</th>
+                    </tr>
+                  </thead>
+                  <tbody id="bench-results-tbody"></tbody>
+                </table>
+              </div>
+              <p class="muted-text small-note" id="bench-ci-note"></p>
+            </div>
+          </article>
         </section>
 
         <!-- ============================================================
@@ -779,11 +836,16 @@
                 <a class="btn btn-secondary btn-sm" id="btn-export-json" href="#" download>Download JSON</a>
                 <a class="btn btn-secondary btn-sm" id="btn-export-csv" href="#" download>Download CSV</a>
                 <button type="button" class="btn btn-primary btn-sm" id="btn-hist-load-stage">Load into Overview &amp; Stage</button>
+                <button type="button" class="btn btn-secondary btn-sm hidden" id="btn-hist-open-detection">Open in Vehicle Detection</button>
                 <button type="button" class="btn btn-danger btn-sm" id="btn-hist-delete">Delete Run</button>
               </div>
             </div>
 
             <div id="hist-completeness-warning" class="inline-warning hidden"></div>
+            <div class="card-header" style="margin-top:4px;">
+              <span class="muted-text small-note">Full-run timestamp-aligned historical telemetry</span>
+              <span class="badge badge-info" id="hist-charts-coverage">0 samples</span>
+            </div>
 
             <div class="mini-kpi-row" id="hist-detail-kpis"></div>
 

@@ -1,0 +1,31 @@
+# Phase 12 Reproducible Performance Evaluation & Benchmarking Configuration
+duration_sec: 180.0
+tick_dt_sec: 0.5
+adaptive_decision_interval_sec: 1.0
+phase_plan: "4_approach"
+through_probability: 0.70
+
+seeds:
+  - 42
+  - 101
+  - 2026
+
+single_scenarios:
+  - balanced
+  - congested_north
+  - oversaturated
+  - low_density_starvation
+
+multi_scenarios:
+  - balanced
+  - congested_downstream
+  - oversaturated
+  - starvation
+  - spillback
+
+core_algorithms:
+  - fixed_time
+  - fcfs
+  - round_robin
+  - priority
+  - hybrid

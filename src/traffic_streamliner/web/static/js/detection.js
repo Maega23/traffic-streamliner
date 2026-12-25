@@ -1,5 +1,6 @@
 /**
- * Vehicle Detection & Lane-Density panel (strict VIDEO / ESTIMATED provenance, safe sample viewer & JSON importer).
+ * Vehicle Detection & Lane-Density panel (strict VIDEO / ESTIMATED provenance,
+ * Chiang Mai dict-ROI metadata, full executable CLI commands, and video charts).
  */
 (function (global) {
   "use strict";
@@ -20,7 +21,7 @@
     if (list.length === 0) {
       if (img) img.classList.add("hidden");
       if (empty) {
-        empty.textContent = "No pre-rendered annotated PNG frames present in data/outputs/. Run the CLI script to generate frames.";
+        empty.textContent = "No pre-rendered annotated PNG frames present in data/outputs/. Run the CLI commands below to regenerate frames.";
         empty.classList.remove("hidden");
       }
       return;
@@ -56,7 +57,15 @@
       const notice = document.getElementById("det-honest-notice");
       const attrPre = document.getElementById("det-attribution-pre");
       const roiTbody = document.getElementById("det-roi-tbody");
+      const cliDet = document.getElementById("det-cli-detection");
+      const cliDen = document.getElementById("det-cli-density");
       if (notice && samplesData.notice) notice.textContent = samplesData.notice;
+      if (cliDet && samplesData.cli_commands && samplesData.cli_commands.vehicle_detection) {
+        cliDet.textContent = samplesData.cli_commands.vehicle_detection;
+      }
+      if (cliDen && samplesData.cli_commands && samplesData.cli_commands.lane_density) {
+        cliDen.textContent = samplesData.cli_commands.lane_density;
+      }
       if (attrPre) attrPre.textContent = samplesData.attribution || "No attribution document loaded.";
       if (roiTbody) {
         while (roiTbody.firstChild) roiTbody.removeChild(roiTbody.firstChild);
@@ -67,6 +76,7 @@
             api.el("td", { textContent: ln.approach }),
             api.el("td", { textContent: ln.role }),
             api.el("td", { textContent: ln.scheduling_eligible ? "Yes" : "No" }),
+            api.el("td", { textContent: ln.observation_available === false ? "No (Unavailable)" : "Yes" }),
             api.el("td", { textContent: ln.capacity_pcu }),
           ]));
         });
@@ -82,32 +92,38 @@
     const empty = document.getElementById("det-run-empty");
     const detail = document.getElementById("det-run-detail");
     const tbody = document.getElementById("det-obs-tbody");
+    global.TrafficCharts.clearCharts(["chart-video-density", "chart-video-counts"]);
     if (!runId) {
       if (empty) empty.classList.remove("hidden");
       if (detail) detail.classList.add("hidden");
       return;
     }
     try {
-      const res = await api.getObservations(runId, { limit: 500, offset: 0 });
-      const rows = res.items || [];
+      const [obsRes, tsRes] = await Promise.all([
+        api.getObservations(runId, { limit: 500, offset: 0 }),
+        api.getTimeseries(runId, 180),
+      ]);
+      const rows = obsRes.items || [];
       if (empty) empty.classList.add("hidden");
       if (detail) detail.classList.remove("hidden");
       if (tbody) {
         while (tbody.firstChild) tbody.removeChild(tbody.firstChild);
         rows.forEach((r) => {
+          const isAvail = r.observation_available !== false && r.observation_available !== 0;
+          const waitVal = r.oldest_queued_wait_sec ?? r.avg_queued_wait_sec;
           tbody.appendChild(api.el("tr", null, [
             api.el("td", { textContent: api.fmtNum(r.timestamp_sec, 2) }),
             api.el("td", { textContent: `${r.lane_id} (${r.lane_role})` }),
-            api.el("td", { textContent: r.occupancy_count }),
-            api.el("td", { textContent: r.queued_count }),
-            api.el("td", { textContent: api.fmtNum(r.pcu_load, 2) }),
-            api.el("td", { textContent: `${api.fmtNum(r.density_score, 2)} (${r.congestion_level})` }),
-            api.el("td", { textContent: (r.oldest_queued_wait_sec ?? r.avg_queued_wait_sec) !== null && (r.oldest_queued_wait_sec ?? r.avg_queued_wait_sec) !== undefined ? api.fmtNum(r.oldest_queued_wait_sec ?? r.avg_queued_wait_sec, 1) : "—" }),
+            api.el("td", { textContent: isAvail ? String(r.occupancy_count) : "UNAVAILABLE" }),
+            api.el("td", { textContent: isAvail ? String(r.queued_count) : "UNAVAILABLE" }),
+            api.el("td", { textContent: isAvail ? api.fmtNum(r.pcu_load, 2) : "UNAVAILABLE" }),
+            api.el("td", { textContent: isAvail ? `${api.fmtNum(r.density_score, 2)} (${r.congestion_level})` : "UNAVAILABLE" }),
+            api.el("td", { textContent: isAvail && waitVal !== null && waitVal !== undefined ? api.fmtNum(waitVal, 1) : "N/A" }),
             api.el("td", null, api.el("span", { className: "provenance-badge provenance-video", textContent: `${String(r.source_type || "video").toUpperCase()} / ${String(r.metric_precision || "estimated").toUpperCase()}` })),
           ]));
         });
       }
-      global.TrafficCharts.renderVideoDensityChart(rows);
+      global.TrafficCharts.renderVideoCharts(tsRes);
     } catch (err) {
       if (global.TrafficDashboard) global.TrafficDashboard.showGlobalError(err.message);
     }
@@ -128,7 +144,7 @@
       items.forEach((r) => {
         sel.appendChild(api.el("option", {
           value: r.run_id,
-          textContent: `${r.run_id} | ${r.scenario} [${r.created_at_utc.slice(0, 19)}]`,
+          textContent: `${r.run_id} | ${r.scenario} [${r.status}] (${r.created_at_utc.slice(0, 19)})`,
         }));
       });
       if (selectRunId) sel.value = selectRunId;
@@ -171,21 +187,31 @@
         if (errBox) { errBox.textContent = ""; errBox.classList.add("hidden"); }
 
         let parsed;
+        let obsArray;
+        let detectedIid = document.getElementById("det-intersection-id").value.trim();
+        let detectedLabel = document.getElementById("det-source-label").value.trim();
         try {
           parsed = JSON.parse(document.getElementById("det-json-input").value || "[]");
-          if (!Array.isArray(parsed) || parsed.length === 0) {
-            throw new Error("Provide a non-empty JSON array of observation objects.");
+          if (Array.isArray(parsed)) {
+            obsArray = parsed;
+          } else if (parsed && typeof parsed === "object" && Array.isArray(parsed.observations)) {
+            obsArray = parsed.observations;
+            if (parsed.intersection_id) detectedIid = String(parsed.intersection_id);
+            if (parsed.source_label) detectedLabel = String(parsed.source_label);
+          } else {
+            throw new Error("Provide a JSON array of observations or a CLI export object containing 'observations'.");
+          }
+          if (obsArray.length === 0) {
+            throw new Error("Observations list cannot be empty.");
           }
         } catch (parseErr) {
           if (errBox) { errBox.textContent = parseErr.message; errBox.classList.remove("hidden"); }
           return;
         }
 
-        const sourceLabel = document.getElementById("det-source-label").value.trim();
-        const iid = document.getElementById("det-intersection-id").value.trim();
         try {
-          const created = await api.createVideoRun({ source_label: sourceLabel, intersection_id: iid });
-          await api.ingestVideoObservations(created.run_id, { intersection_id: iid, observations: parsed });
+          const created = await api.createVideoRun({ source_label: detectedLabel, intersection_id: detectedIid });
+          await api.ingestVideoObservations(created.run_id, { intersection_id: detectedIid, observations: obsArray });
           await refreshVideoRuns(created.run_id);
         } catch (err) {
           if (errBox) { errBox.textContent = err.message; errBox.classList.remove("hidden"); }

@@ -1,5 +1,6 @@
 /**
- * Persisted Run History panel: filtering, pagination, audit tabs, charts, JSON/CSV exports, reset & safe delete.
+ * Persisted Run History panel: filtering, pagination, audit tabs, full-horizon charts,
+ * strict provenance gating, JSON/CSV downloads, and confirmation-guarded deletion.
  */
 (function (global) {
   "use strict";
@@ -12,6 +13,7 @@
   let selectedRun = null;
   let currentSubtab = "transitions";
   let pendingDeleteRunId = null;
+  let detailSeq = 0;
 
   function renderRunTable() {
     const tbody = document.getElementById("hist-runs-tbody");
@@ -172,28 +174,49 @@
   }
 
   async function openRunDetail(runId) {
+    const seq = ++detailSeq;
     const card = document.getElementById("hist-detail-card");
     const title = document.getElementById("hist-detail-title");
     const subtitle = document.getElementById("hist-detail-subtitle");
     const warn = document.getElementById("hist-completeness-warning");
     const kpiBox = document.getElementById("hist-detail-kpis");
+    const loadStageBtn = document.getElementById("btn-hist-load-stage");
+    const openDetBtn = document.getElementById("btn-hist-open-detection");
     if (!card) return;
 
+    global.TrafficCharts.clearCharts(["chart-hist-profile", "chart-hist-flow"]);
+
     try {
-      const [runRow, obsRes] = await Promise.all([
+      const [runRow, tsRes] = await Promise.all([
         api.getRun(runId),
-        api.getObservations(runId, { limit: 500, offset: 0 }),
+        api.getTimeseries(runId, 180),
       ]);
+      if (seq !== detailSeq) return;
       selectedRun = runRow;
       card.classList.remove("hidden");
+      const isVideo = runRow.source_type === "video" || runRow.run_type === "video_analysis";
+
       if (title) title.textContent = `Run ${runRow.run_id} (${runRow.status})`;
       if (subtitle) {
-        subtitle.textContent = `${runRow.run_type} | scheduler=${runRow.algorithm} | scenario=${runRow.scenario} | seed=${runRow.seed} | source=${runRow.source_type}/${runRow.metric_precision}`;
+        subtitle.textContent = `${runRow.run_type} | scheduler=${runRow.algorithm} | scenario=${runRow.scenario} | seed=${runRow.seed} | provenance=${runRow.source_type.toUpperCase()}/${runRow.metric_precision.toUpperCase()}`;
       }
+
+      if (loadStageBtn) {
+        loadStageBtn.disabled = isVideo;
+        loadStageBtn.classList.toggle("hidden", isVideo);
+        loadStageBtn.title = isVideo ? "VIDEO / ESTIMATED runs cannot be loaded into simulation controls" : "";
+      }
+      if (openDetBtn) {
+        openDetBtn.classList.toggle("hidden", !isVideo);
+      }
+
       if (warn) {
         const gaps = Number(runRow.cursor_gaps_detected || 0);
         if (runRow.telemetry_complete === false || gaps > 0) {
           warn.textContent = `Data completeness warning: ${gaps} event cursor gap(s) detected during simulation buffering; some historical audit events may be incomplete.`;
+          warn.classList.remove("hidden");
+        } else if (tsRes && tsRes.downsampled) {
+          warn.textContent = `Chart coverage notice: displaying ${tsRes.returned_timestamps} evenly sampled complete timestamps across all ${tsRes.total_timestamps} persisted timestamps (${Number(tsRes.coverage_start_sec || 0).toFixed(1)}s–${Number(tsRes.coverage_end_sec || 0).toFixed(1)}s).`;
           warn.classList.remove("hidden");
         } else {
           warn.classList.add("hidden");
@@ -205,20 +228,32 @@
       const s = (runRow.metrics && runRow.metrics.summary) || {};
       if (kpiBox) {
         while (kpiBox.firstChild) kpiBox.removeChild(kpiBox.firstChild);
-        const isSingle = runRow.run_type === "single_intersection";
-        const pairs = [
-          [isSingle ? "Departures" : "Final Network Exits", isSingle ? s.total_departures : s.final_network_exits],
-          ["Obs Avg Wait (s)", api.fmtNum(isSingle ? s.observed_all_avg_queued_wait_sec : s.observed_all_avg_network_wait_sec)],
-          ["Throughput (vpm)", api.fmtNum(isSingle ? s.throughput_vpm : s.network_exit_throughput_vpm)],
-          ["Starvation Events", s.starvation_event_count ?? 0],
-          ["Conservation", s.conservation_verified === true ? "VERIFIED" : s.conservation_verified === false ? "FAILED" : "N/A"],
-        ];
+        let pairs;
+        if (isVideo) {
+          pairs = [
+            ["Provenance", "VIDEO / ESTIMATED"],
+            ["Source Clip", runRow.scenario],
+            ["Observation Rows", tsRes ? tsRes.total_observation_rows : 0],
+            ["Timestamps", tsRes ? tsRes.total_timestamps : 0],
+            ["Simulation Controls", "Isolated (N/A)"],
+          ];
+        } else {
+          const isSingle = runRow.run_type === "single_intersection";
+          pairs = [
+            [isSingle ? "Completed Departures" : "Final Network Exits", isSingle ? (s.total_departures ?? "N/A") : (s.final_network_exits ?? "N/A")],
+            ...(isSingle ? [] : [["Intersection Departures", s.total_intersection_departures ?? "N/A"]]),
+            ["Obs Avg Wait (s)", s.observed_all_avg_queued_wait_sec !== undefined || s.observed_all_avg_network_wait_sec !== undefined ? api.fmtNum(isSingle ? s.observed_all_avg_queued_wait_sec : s.observed_all_avg_network_wait_sec) : "N/A"],
+            ["Throughput (vpm)", s.throughput_vpm !== undefined || s.network_exit_throughput_vpm !== undefined ? api.fmtNum(isSingle ? s.throughput_vpm : s.network_exit_throughput_vpm) : "N/A"],
+            ["Starvation Events", s.starvation_event_count ?? 0],
+            ["Conservation", s.conservation_verified === true ? "VERIFIED" : s.conservation_verified === false ? "FAILED" : "N/A"],
+          ];
+        }
         pairs.forEach(([k, v]) => {
-          kpiBox.appendChild(api.el("div", { className: "mini-kpi" }, [api.el("span", { textContent: k }), api.el("strong", { textContent: v ?? "—" })]));
+          kpiBox.appendChild(api.el("div", { className: "mini-kpi" }, [api.el("span", { textContent: k }), api.el("strong", { textContent: v ?? "N/A" })]));
         });
       }
 
-      global.TrafficCharts.renderHistoricalCharts(obsRes.items || []);
+      global.TrafficCharts.renderHistoricalCharts(tsRes);
       await loadSubtabData(runId);
       card.scrollIntoView({ behavior: "auto", block: "nearest" });
     } catch (err) {
@@ -263,6 +298,7 @@
     const searchInput = document.getElementById("hist-search");
     const dsSel = document.getElementById("hist-export-dataset");
     const loadStageBtn = document.getElementById("btn-hist-load-stage");
+    const openDetBtn = document.getElementById("btn-hist-open-detection");
     const delBtn = document.getElementById("btn-hist-delete");
     const dlgCancel = document.getElementById("btn-del-cancel");
     const dlgConfirm = document.getElementById("btn-del-confirm");
@@ -293,9 +329,17 @@
 
     if (loadStageBtn) {
       loadStageBtn.addEventListener("click", () => {
-        if (selectedRun && global.TrafficDashboard) {
+        if (selectedRun && selectedRun.source_type !== "video" && global.TrafficDashboard) {
           global.TrafficDashboard.attachExistingRun(selectedRun.run_id);
           global.TrafficDashboard.switchSection("simulation");
+        }
+      });
+    }
+    if (openDetBtn) {
+      openDetBtn.addEventListener("click", () => {
+        if (selectedRun && global.TrafficDashboard) {
+          global.TrafficDashboard.switchSection("detection");
+          if (global.DetectionPanel) global.DetectionPanel.refreshVideoRuns(selectedRun.run_id);
         }
       });
     }

@@ -1,0 +1,29 @@
+# Traffic Streamliner — Phase 12 Benchmarking Methodology & Statistical Guide
+
+## 1. Experimental Protocol & Identical-Trace Parity
+All Phase 12 experiments execute via `src/traffic_streamliner/evaluation/runner.py` (`scripts/run_benchmark.py`), completely independent of Flask HTTP handlers, SQLite telemetry sampling, and browser polling:
+- **Reproducible Seeds:** `42`, `101`, and `2026` (`180.0s` simulation horizon, `0.5s` discrete tick step, `1.0s` adaptive decision interval, `4_approach` phase plan).
+- **Trace Reuse & Hash Verification:** For every `(mode, scenario, seed)` cell, `generate_arrival_trace()` or `generate_network_arrival_trace()` executes **once**, producing a frozen arrival/route sequence verified via SHA-256 (`arrival_trace_hash`) across all schedulers and ablation variants.
+- **Invariant Physical Constraints:** Signal minimums/maximums (`min_green=10s`, `max_green=60s`, `yellow=3s`, `all_red=2s`), saturation flow (`0.60 PCU/s`), lane capacities, PCU weights (`1.0 / 0.5 / 2.5 / 3.0`), and link capacities/transit times (`12.0 PCU`, `6.0s`) are strictly verified identically via `physical_constraints_hash`, while mandatory conflict/clearance/link-capacity constraints remain enabled across every variant.
+
+## 2. Metrics & Formulas
+- **Observed-All Average Wait (`observed_all_avg_wait_sec`):** Horizon-censored queued waiting accumulated up to `t = duration_sec` across both completed and remaining in-system vehicles (`in_lane` + `overflow` + `link_end` on 2×2 networks). Preferred for comparing congested runs where high-delay vehicles may not yet exit before horizon end.
+- **Completed-Vehicle Average & 95th Percentile Wait:** Excludes vehicles still waiting at horizon end; reported as `None`/`N/A` if zero departures/exits complete (never substituted with `0.0`).
+- **Jain's Fairness Index (Raw vs. Demand-Normalized):**
+  - Raw Throughput JFI: $J_{\text{raw}}(x) = \frac{(\sum x_i)^2}{n \sum x_i^2}$ over per-approach discharges (undefined / `None` when total service is zero).
+  - Demand-Normalized JFI: Computed identically over $r_i = \text{departures}_i / \text{arrivals}_i$ excluding zero-arrival approaches, preventing under-demanded approaches from skewing fairness scores. On 2×2 networks, values are averaged across active intersections with arrivals $> 0$.
+- **Statistical Summarization (`statistics.py`):**
+  - Mean $\bar{x} = \frac{1}{n}\sum x_i$ and sample standard deviation $s = \sqrt{\frac{1}{n-1}\sum (x_i - \bar{x})^2}$ computed strictly over finite non-`None` seed observations (`available_n`).
+  - Two-sided 95% Student-$t$ Confidence Interval: $\bar{x} \pm t_{0.975, n-1}\frac{s}{\sqrt{n}}$ using exact $t$ critical values (`t=4.3027` for $df=2$, $n=3$ seeds), explicitly flagged as exploratory given small seed count.
+  - Paired Comparison vs. Fixed-Time: Matches identical `(scenario, seed)` traces, computes paired difference $\Delta_i = x_{\text{cand},i} - x_{\text{base},i}$, and calculates percentage improvement strictly when $|\bar{x}_{\text{base}}| > 10^{-9}$ (`None` otherwise).
+
+## 3. Core Comparative & Ablation Findings (`n=3` seeds, `180s`)
+Results from [aggregated_summary.csv](../data/benchmarks/phase12/aggregated_summary.csv) and [ablation_summary.csv](../data/benchmarks/phase12/ablation_summary.csv) reveal genuine algorithmic trade-offs without forcing Hybrid to win every scenario:
+- **Uniformly Balanced & Oversaturated Scenarios (Single & Network):** `fixed_time` (`30s` green) and `round_robin` (`20s` quantum) often achieve lower observed waiting time and higher throughput (`64.67` / `61.67 vpm` vs `46.33 vpm` Hybrid on multi `oversaturated`; `24.78` / `22.78 vpm` vs `20.00 vpm` on single `oversaturated`). Because every approach is saturated, adaptive phase switching incurs frequent `3s YELLOW + 2s ALL_RED = 5s` clearance losses relative to longer non-preemptive phases.
+- **Downstream Spillback & Asymmetric Network Congestion (`multi_intersection / spillback`, `congested_downstream`):** Coordinated `hybrid` outperforms `fixed_time` on wait (`61.45s` vs `63.89s`, `+3.8%` on `spillback`; `57.47s` vs `58.32s`, `+1.4%` on `congested_downstream`), increases `spillback` network exit throughput from `23.89` to `28.89 vpm` (`+20.9%`), raises demand-normalized fairness (`0.959` vs `0.870`), and holds stop-bar spillback to `0.0 mv·s` (compared to `52.0 mv·s` for Priority and `23.8 mv·s` for FCFS).
+- **Starvation vs. Throughput Trade-Off (Ablation):** On `single_intersection / low_density_starvation`, Priority & `hybrid_starvation_off` maximize raw throughput (`21.67` & `21.22 vpm`) by starving low-demand `W` (`NormFair = 0.701` & `0.695`), whereas `hybrid_starvation_on` preserves fairness (`0.910`) at a small throughput trade-off (`19.44 vpm`) and slightly higher observed wait (`60.05s` vs `58.07s`).
+- **Spillback-Aware vs. Green-Wave Ablation:** Removing spillback awareness (`hybrid_greenwave_only`, `hybrid_independent`) causes `38.7` and `40.3 mv·s` of stop-bar spillback on `spillback`, while `spillback_aware=True` eliminates stop-bar spillback (`0.0 mv·s`) at the expense of higher upstream `blocked_demand_vehicle_seconds` (`2033.4 veh·s` vs `804.3 veh·s`) because vehicles wait behind held phases rather than blocking the intersection box. Adding green-wave lookahead (`hybrid_full_coord`) improves `spillback` exit throughput slightly over `spillback_only` (`28.89` vs `28.67 vpm`).
+
+## 4. Assumptions & Limitations
+- Uses simplified deterministic FIFO queue and link-transit physics (`0.60 PCU/s` service, uniform downstream routing ratio `0.70`); does not simulate microscopic car-following, lane-changing, or unprotected left-turn conflicts.
+- `n = 3` seeds yields wide Student-$t$ intervals ($df = 2$); treat multi-scenario trends as structured empirical evidence rather than universal asymptotic guarantees.
