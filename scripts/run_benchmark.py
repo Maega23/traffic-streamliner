@@ -31,8 +31,8 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--output-dir",
         type=Path,
-        default=PROJECT_ROOT / "data" / "benchmarks" / "phase12",
-        help="Output directory for raw CSV/JSON, statistical summaries, and PNG charts",
+        default=PROJECT_ROOT / "data" / "benchmarks" / "phase13_extended",
+        help="Output directory for raw CSV/JSON, statistical summaries, and PNG charts (preserves original data/benchmarks/phase12)",
     )
     parser.add_argument(
         "--duration",
@@ -101,9 +101,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"\n--- {mode} (Core 5 Schedulers: Mean +- SD across {len(bench_cfg.seeds)} seeds) ---")
         print(
             f"{'Scenario':22s} | {'Variant':12s} | {'ObsWait(s)':>13s} | {'%vsFix':>7s} | "
-            f"{'TP(vpm)':>12s} | {'NormFair':>11s} | {'Starv':>8s} | {'SpillMvS':>11s}"
+            f"{'TP(vpm)':>12s} | {'NormFair':>11s} | {'Starv':>8s} | {'Wait>=90':>9s} | {'SpillMvS':>11s}"
         )
-        print("-" * 112)
+        print("-" * 124)
         for e in entries:
             m = e["metrics"]
             p = e["paired_vs_fixed_time"]
@@ -114,6 +114,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 f"{_fmt_stat(m['throughput_vpm']):>12s} | "
                 f"{_fmt_stat(m['jains_fairness_normalized'], 3):>11s} | "
                 f"{_fmt_stat(m['starvation_event_count'], 1):>8s} | "
+                f"{_fmt_stat(m.get('vehicles_exceeding_max_wait', {}), 1):>9s} | "
                 f"{_fmt_stat(m['stop_bar_spillback_movement_seconds'], 1):>11s}"
             )
 

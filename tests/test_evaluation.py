@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+from dataclasses import replace
 import json
 from pathlib import Path
 import sys
@@ -15,7 +16,7 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from app import create_app
-from traffic_streamliner.config import load_config
+from traffic_streamliner.config import ConfigError, load_config
 from traffic_streamliner.core.models import PhasePlanType, SchedulingAlgorithm
 from traffic_streamliner.evaluation.plots import generate_benchmark_plots
 from traffic_streamliner.evaluation.runner import (
@@ -164,6 +165,60 @@ class TestEvaluationStatisticsAndRunner(unittest.TestCase):
                 self.assertEqual(res_ok.get_json()["total_runs"], 1)
             finally:
                 app.extensions["session_manager"].shutdown()
+
+    def test_benchmark_config_validation_rejects_bad_inputs(self) -> None:
+        bad_payloads = [
+            "duration_sec: 0\nseeds: [42]\n",
+            "duration_sec: true\nseeds: [42]\n",
+            "duration_sec: 60\ntick_dt_sec: 120\nseeds: [42]\n",
+            "duration_sec: 60\nthrough_probability: 1.5\nseeds: [42]\n",
+            "duration_sec: 60\nseeds: [42, 42]\n",
+            "duration_sec: 60\nseeds: [true]\n",
+            "duration_sec: 60\nseeds: [42]\nsingle_scenarios: [balanced, balanced]\n",
+            "duration_sec: 60\nseeds: [42]\nmulti_scenarios: [nonexistent_scenario]\n",
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            for idx, yml in enumerate(bad_payloads):
+                p = Path(tmp) / f"bad_{idx}.yaml"
+                p.write_text(yml, encoding="utf-8")
+                with self.assertRaises(ConfigError, msg=f"Payload #{idx} should fail"):
+                    load_benchmark_config(p)
+
+    def test_independent_threshold_violation_and_provenance(self) -> None:
+        app_cfg = load_config(PROJECT_ROOT / "configs" / "default_config.yaml")
+        # Use a short 20s threshold in a test copy so 60s runs cross threshold quickly
+        fast_starv_cfg = replace(
+            app_cfg,
+            starvation=replace(app_cfg.starvation, max_wait_sec=20.0),
+        )
+        cfg = BenchmarkConfig(
+            duration_sec=60.0,
+            tick_dt_sec=1.0,
+            adaptive_decision_interval_sec=2.0,
+            phase_plan=PhasePlanType.FOUR_APPROACH,
+            through_probability=0.70,
+            seeds=(42,),
+            single_scenarios=(ArrivalScenario.OVERSATURATED,),
+            multi_scenarios=(NetworkScenario.SPILLBACK,),
+            core_algorithms=(SchedulingAlgorithm.FIXED_TIME, SchedulingAlgorithm.HYBRID),
+        )
+        bundle = BenchmarkRunner(fast_starv_cfg, cfg).run_all()
+        prov = bundle["provenance"]
+        self.assertIn("effective_config", prov)
+        self.assertIn("pcu_weights", prov["effective_config"]["density"])
+        self.assertIn("topology", prov)
+        self.assertIn("physical_constraints_hashes", prov)
+        self.assertEqual(set(prov["physical_constraints_hashes"].keys()), {"single_intersection", "multi_intersection"})
+        self.assertIn("trace_hashes", prov)
+
+        off_runs = [
+            r for r in bundle["raw_runs"]
+            if r["variant_id"] == "ablation_hybrid_starvation_off"
+        ]
+        self.assertEqual(len(off_runs), 1)
+        self.assertEqual(off_runs[0]["starvation_event_count"], 0)
+        self.assertGreater(off_runs[0]["vehicles_exceeding_max_wait"], 0)
+        self.assertGreater(off_runs[0]["pct_vehicles_exceeding_max_wait"], 0.0)
 
 
 if __name__ == "__main__":

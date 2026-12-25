@@ -6,6 +6,7 @@ import csv
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 import json
+import math
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 import yaml
@@ -62,38 +63,95 @@ class BenchmarkConfig:
     core_algorithms: Tuple[SchedulingAlgorithm, ...]
 
 
+def _parse_finite_float(val: Any, name: str, *, min_exclusive: Optional[float] = None, bounds: Optional[Tuple[float, float]] = None) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ConfigError(f"Benchmark config '{name}' must be numeric, got {val!r}")
+    f = float(val)
+    if not math.isfinite(f):
+        raise ConfigError(f"Benchmark config '{name}' must be finite, got {val!r}")
+    if min_exclusive is not None and f <= min_exclusive:
+        raise ConfigError(f"Benchmark config '{name}' must be > {min_exclusive}, got {f}")
+    if bounds is not None and not (bounds[0] <= f <= bounds[1]):
+        raise ConfigError(f"Benchmark config '{name}' must be within [{bounds[0]}, {bounds[1]}], got {f}")
+    return f
+
+
 def load_benchmark_config(path: Path) -> BenchmarkConfig:
     if not path.is_file():
         raise ConfigError(f"Benchmark config not found: {path}")
-    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    try:
+        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except yaml.YAMLError as exc:
+        raise ConfigError(f"Malformed benchmark YAML in {path}: {exc}") from exc
     if not isinstance(raw, dict):
         raise ConfigError("Benchmark config must be a YAML mapping")
 
-    duration = float(raw.get("duration_sec", 180.0))
-    tick = float(raw.get("tick_dt_sec", 0.5))
-    adapt = float(raw.get("adaptive_decision_interval_sec", 1.0))
-    if duration <= 0.0 or tick <= 0.0 or adapt <= 0.0:
-        raise ConfigError("Benchmark duration_sec, tick_dt_sec, and adaptive_decision_interval_sec must be > 0")
+    duration = _parse_finite_float(raw.get("duration_sec", 180.0), "duration_sec", min_exclusive=0.0)
+    tick = _parse_finite_float(raw.get("tick_dt_sec", 0.5), "tick_dt_sec", min_exclusive=0.0)
+    adapt = _parse_finite_float(raw.get("adaptive_decision_interval_sec", 1.0), "adaptive_decision_interval_sec", min_exclusive=0.0)
+    if tick > duration + 1e-9:
+        raise ConfigError(f"tick_dt_sec ({tick}) cannot exceed duration_sec ({duration})")
+    if adapt > duration + 1e-9:
+        raise ConfigError(f"adaptive_decision_interval_sec ({adapt}) cannot exceed duration_sec ({duration})")
 
-    plan = PhasePlanType(str(raw.get("phase_plan", "4_approach")))
-    tp = float(raw.get("through_probability", 0.70))
-    if not (0.0 <= tp <= 1.0):
-        raise ConfigError("through_probability must be within [0, 1]")
+    raw_plan = raw.get("phase_plan", "4_approach")
+    try:
+        plan = PhasePlanType(str(raw_plan))
+    except ValueError as exc:
+        raise ConfigError(f"Invalid phase_plan '{raw_plan}'") from exc
 
-    seeds = tuple(int(s) for s in raw.get("seeds", [42, 101, 2026]))
-    if not seeds or any(s < 0 for s in seeds):
-        raise ConfigError("seeds must be non-empty non-negative integers")
+    tp = _parse_finite_float(raw.get("through_probability", 0.70), "through_probability", bounds=(0.0, 1.0))
 
-    single_scens = tuple(ArrivalScenario(str(s)) for s in raw.get("single_scenarios", ["balanced", "congested_north", "oversaturated", "low_density_starvation"]))
-    multi_scens = tuple(NetworkScenario(str(s)) for s in raw.get("multi_scenarios", ["balanced", "congested_downstream", "oversaturated", "starvation", "spillback"]))
-    algos = tuple(SchedulingAlgorithm(str(a)) for a in raw.get("core_algorithms", ["fixed_time", "fcfs", "round_robin", "priority", "hybrid"]))
+    raw_seeds = raw.get("seeds", [42, 101, 2026])
+    if not isinstance(raw_seeds, list) or not raw_seeds:
+        raise ConfigError("Benchmark config 'seeds' must be a non-empty list of integers")
+    parsed_seeds: List[int] = []
+    seen_seeds: set[int] = set()
+    for item in raw_seeds:
+        if isinstance(item, bool) or not isinstance(item, int) or item < 0:
+            raise ConfigError(f"Every seed must be a non-negative integer, got {item!r}")
+        if item in seen_seeds:
+            raise ConfigError(f"Duplicate seed {item} in benchmark config")
+        seen_seeds.add(item)
+        parsed_seeds.append(item)
+
+    raw_single = raw.get("single_scenarios", ["balanced", "congested_north", "oversaturated", "low_density_starvation"])
+    raw_multi = raw.get("multi_scenarios", ["balanced", "congested_downstream", "oversaturated", "starvation", "spillback"])
+    raw_algos = raw.get("core_algorithms", ["fixed_time", "fcfs", "round_robin", "priority", "hybrid"])
+    for key_name, val_list in (
+        ("single_scenarios", raw_single),
+        ("multi_scenarios", raw_multi),
+        ("core_algorithms", raw_algos),
+    ):
+        if not isinstance(val_list, list) or not val_list:
+            raise ConfigError(f"Benchmark config '{key_name}' must be a non-empty list")
+
+    def _parse_enum_list(items: List[Any], enum_cls: Any, field_name: str) -> Tuple[Any, ...]:
+        res: List[Any] = []
+        seen: set[Any] = set()
+        for it in items:
+            if not isinstance(it, str):
+                raise ConfigError(f"Invalid {field_name} entry {it!r}: expected string")
+            try:
+                ev = enum_cls(it)
+            except ValueError as exc:
+                raise ConfigError(f"Unsupported {field_name} value '{it}'") from exc
+            if ev in seen:
+                raise ConfigError(f"Duplicate {field_name} entry '{it}'")
+            seen.add(ev)
+            res.append(ev)
+        return tuple(res)
+
+    single_scens = _parse_enum_list(raw_single, ArrivalScenario, "single_scenarios")
+    multi_scens = _parse_enum_list(raw_multi, NetworkScenario, "multi_scenarios")
+    algos = _parse_enum_list(raw_algos, SchedulingAlgorithm, "core_algorithms")
     return BenchmarkConfig(
         duration_sec=duration,
         tick_dt_sec=tick,
         adaptive_decision_interval_sec=adapt,
         phase_plan=plan,
         through_probability=tp,
-        seeds=seeds,
+        seeds=tuple(parsed_seeds),
         single_scenarios=single_scens,
         multi_scenarios=multi_scens,
         core_algorithms=algos,
@@ -223,6 +281,8 @@ METRIC_SPECS: List[Tuple[str, bool]] = [
     ("jains_fairness_normalized", False),
     ("starvation_event_count", True),
     ("unresolved_starvation_episodes", True),
+    ("vehicles_exceeding_max_wait", True),
+    ("pct_vehicles_exceeding_max_wait", True),
     ("stop_bar_spillback_movement_seconds", True),
     ("blocked_demand_vehicle_seconds", True),
     ("green_wave_recommendation_count", False),
@@ -320,6 +380,12 @@ class BenchmarkRunner:
                     "jains_fairness_normalized": round(m.demand_normalized_jains_fairness, 6) if m.demand_normalized_jains_fairness is not None else None,
                     "starvation_event_count": m.starvation_event_count,
                     "unresolved_starvation_episodes": m.unresolved_starvation_episodes,
+                    "vehicles_exceeding_max_wait": m.vehicles_exceeding_max_wait,
+                    "pct_vehicles_exceeding_max_wait": (
+                        round(100.0 * m.vehicles_exceeding_max_wait / m.total_arrivals, 6)
+                        if m.total_arrivals > 0
+                        else None
+                    ),
                     "stop_bar_spillback_movement_seconds": 0.0,
                     "blocked_demand_vehicle_seconds": 0.0,
                     "peak_link_occupancy_ratio": None,
@@ -417,6 +483,12 @@ class BenchmarkRunner:
                     "jains_fairness_normalized": round(norm_jfi, 6) if norm_jfi is not None else None,
                     "starvation_event_count": m.starvation_event_count,
                     "unresolved_starvation_episodes": m.unresolved_starvation_episodes,
+                    "vehicles_exceeding_max_wait": m.vehicles_exceeding_max_wait,
+                    "pct_vehicles_exceeding_max_wait": (
+                        round(100.0 * m.vehicles_exceeding_max_wait / m.total_external_arrivals, 6)
+                        if m.total_external_arrivals > 0
+                        else None
+                    ),
                     "stop_bar_spillback_movement_seconds": round(m.stop_bar_spillback_movement_seconds, 6),
                     "blocked_demand_vehicle_seconds": round(m.blocked_demand_vehicle_seconds, 6),
                     "peak_link_occupancy_ratio": round(m.peak_link_occupancy_ratio, 6),
@@ -488,6 +560,7 @@ class BenchmarkRunner:
         # Verify shared trace hashes match across every variant inside each (mode, scenario, seed)
         trace_registry: Dict[Tuple[str, str, int], str] = {}
         constraint_registry: Dict[Tuple[str, str, int], str] = {}
+        mode_constraint_hashes: Dict[str, str] = {}
         for r in raw_rows:
             k = (r["mode"], r["scenario"], int(r["seed"]))
             th = r["arrival_trace_hash"]
@@ -498,8 +571,36 @@ class BenchmarkRunner:
                 raise RuntimeError(f"Physical constraint mismatch in {k}")
             trace_registry[k] = th
             constraint_registry[k] = ch
+            mode_constraint_hashes[r["mode"]] = ch
 
         agg_rows, ablation_rows = self._aggregate_rows(raw_rows)
+        effective_provenance: Dict[str, Any] = {
+            "effective_config": {
+                "density": asdict(self._cfg.density),
+                "signal_timings": asdict(self._cfg.signal_control.timings),
+                "starvation": asdict(self._cfg.starvation),
+                "simulation": asdict(self._cfg.simulation),
+                "scheduling_weights": asdict(self._cfg.scheduling.weights),
+                "coordination": asdict(self._cfg.coordination),
+            },
+            "topology": {
+                "network_name": self._topology.network_name,
+                "intersections": sorted(self._topology.intersections.keys()),
+                "links": [
+                    asdict(lk)
+                    for lk in sorted(self._topology.links.values(), key=lambda x: x.link_id)
+                ],
+            },
+            "physical_constraints_hashes": mode_constraint_hashes,
+            "trace_hashes": {
+                f"{m}:{s}:{sd}": th for (m, s, sd), th in sorted(trace_registry.items())
+            },
+            "methodology_notes": [
+                "vehicles_exceeding_max_wait and pct_vehicles_exceeding_max_wait measure threshold breaches (>= max_wait_sec) across all runs even when StarvationMonitor is disabled.",
+                "observed_all_avg_wait_sec reflects horizon-censored waiting accumulated up to duration_sec.",
+                "95% Student-t CIs use df = n - 1 across configured seeds and should be interpreted cautiously when n = 3.",
+            ],
+        }
         bundle: Dict[str, Any] = {
             "generated_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "benchmark_config": {
@@ -513,6 +614,7 @@ class BenchmarkRunner:
                 "multi_scenarios": [s.value for s in self._bench.multi_scenarios],
                 "core_algorithms": [a.value for a in self._bench.core_algorithms],
             },
+            "provenance": effective_provenance,
             "trace_hashes": {
                 f"{m}:{s}:{sd}": th for (m, s, sd), th in sorted(trace_registry.items())
             },

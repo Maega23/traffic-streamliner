@@ -1,9 +1,10 @@
 # Traffic Streamliner — Phase 12 Benchmarking Methodology & Statistical Guide
 
 ## 1. Experimental Protocol & Identical-Trace Parity
-All Phase 12 experiments execute via `src/traffic_streamliner/evaluation/runner.py` (`scripts/run_benchmark.py`), completely independent of Flask HTTP handlers, SQLite telemetry sampling, and browser polling:
+All Phase 12/13 experiments execute via `src/traffic_streamliner/evaluation/runner.py` (`scripts/run_benchmark.py`), completely independent of Flask HTTP handlers, SQLite telemetry sampling, and browser polling:
 - **Reproducible Seeds:** `42`, `101`, and `2026` (`180.0s` simulation horizon, `0.5s` discrete tick step, `1.0s` adaptive decision interval, `4_approach` phase plan).
 - **Trace Reuse & Hash Verification:** For every `(mode, scenario, seed)` cell, `generate_arrival_trace()` or `generate_network_arrival_trace()` executes **once**, producing a frozen arrival/route sequence verified via SHA-256 (`arrival_trace_hash`) across all schedulers and ablation variants.
+- **Original vs. Extended Artifacts:** Original verified Phase 12 artifacts remain preserved untouched under `data/benchmarks/phase12/`. Phase 13 runs export to `data/benchmarks/phase13_extended/`, adding full `provenance` metadata (`effective_config`, `topology`, `physical_constraints_hashes`, `trace_hashes`) and monitor-independent threshold violation metrics (`vehicles_exceeding_max_wait`, `pct_vehicles_exceeding_max_wait`) so disabled starvation monitors (`starvation_event_count = 0`) are never misread as zero starvation breaches.
 - **Invariant Physical Constraints:** Signal minimums/maximums (`min_green=10s`, `max_green=60s`, `yellow=3s`, `all_red=2s`), saturation flow (`0.60 PCU/s`), lane capacities, PCU weights (`1.0 / 0.5 / 2.5 / 3.0`), and link capacities/transit times (`12.0 PCU`, `6.0s`) are strictly verified identically via `physical_constraints_hash`, while mandatory conflict/clearance/link-capacity constraints remain enabled across every variant.
 
 ## 2. Metrics & Formulas

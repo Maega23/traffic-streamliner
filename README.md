@@ -1,96 +1,238 @@
-# Traffic Streamliner – AI-Powered Adaptive Traffic Management System
+# Traffic Streamliner — AI-Powered Adaptive Traffic Management System
 
-> **Research Prototype Notice:** Traffic Streamliner is a research prototype and simulation/computer-vision testbed built for Python 3.10.11 on CPU. It is not intended for live public-road signal control.
+> **Research Prototype & Educational Testbed Notice:** Traffic Streamliner is a modular CPU-compatible computer-vision and discrete-event traffic signal research prototype. It is **not** certified hardware firmware and must **not** be connected to live public road signals.
 
-## Overview
-Traffic Streamliner combines **YOLOv8 + ByteTrack** real-time vehicle detection with **OS-inspired traffic signal scheduling** (`Fixed-Time`, `FCFS`, `Round Robin`, `Priority`, and `Hybrid Adaptive`), **safe starvation prevention**, and **multi-intersection coordination** (downstream spillback prevention + green-wave offsets).
+---
 
-## Implemented Phases
-- **Phase 1:** Modular directory layout, Git setup, strict YAML/JSON configuration validation (`configs/default_config.yaml`, `lanes_sample.json`, `network_2x2.json`), and shared domain models (`core/models.py`, `core/metrics.py`).
-- **Phase 2:** Python 3.10.11 `.venv`, CPU-only PyTorch (`2.5.1+cpu`) + torchvision (`0.20.1+cpu`), Ultralytics (`8.4.233`), OpenCV (`4.11.0.86`), ByteTrack (`lapx==0.13.1`), `PyYAML`, `Flask`, `pandas`, `pytest`, and `scripts/verify_environment.py`.
-- **Phase 3:** CPU YOLOv8n vehicle detection, confidence-weighted temporal class stabilization, configurable ByteTrack tracking (`vision/detector.py`), OpenCV video/camera ingestion with stride-aware timestamps, fallback FPS reporting, explicit termination reasons, and resource cleanup (`vision/video_pipeline.py`), plus `scripts/demo_detection.py`.
-- **Phase 4:** Polygon lane ROI validation (`incoming`, `outgoing`, `monitoring_only` roles), extended queue & occlusion-gap-safe stationary estimation, directional stop-line discharge counting (`vision/lane_roi.py`), PCU-weighted density, congestion bands, rolling history, and full-session peak tracking (`analysis/density.py`), plus `scripts/demo_lane_density.py`.
-- **Phase 5:** Five independent traffic signal scheduling strategies (`scheduling/base.py`, `fixed_time.py`, `fcfs.py`, `round_robin.py`, `priority.py`, `hybrid.py`) supporting `4_approach` and `2_phase` plans, strict count/PCU/timestamp validation, role/availability/blocked-phase filtering, normalized hybrid scoring, and `scripts/demo_scheduling.py`.
-- **Phase 6:** Deterministic simulation-only signal FSM controller (`control/signal_controller.py`) with `GreenCommitmentPolicy` (`NON_PREEMPTIVE` preserving `30.0s` Fixed-Time / `20.0s` Round Robin durations vs `EARLY_SWITCH_AFTER_MIN_GREEN`), `SchedulingCadence`, up-to-date timestamp scheduling (`advance_with_scheduler`), exact-timestamp `blocked_phases` & `submit_recommendation` validation, symmetric conflict matrix, `max_transition_history` incremental cursor retrieval, and `scripts/demo_signal_controller.py`.
-- **Phase 7:** Deterministic starvation monitor (`control/starvation.py`) evaluating oldest currently queued vehicle waiting time on eligible incoming lanes (`aging_score = min(1.0, (wait / max_wait_sec) ** aging_exponent)`), preserving `SourceType` / `MetricPrecision` and `wait_basis` (`verified_stationary_duration` vs `elapsed_since_estimated_arrival`), preserving missing/omitted monitored lanes as unknown/occluded, validating `intersection_id`/phases/blocked IDs, propagating effective `blocked_phases`, supporting cursor-gap truncation reporting, integrating with `HybridAdaptiveScheduler` + `SignalController`, and `scripts/demo_starvation.py`.
-- **Phase 8:** Deterministic, vehicle-level, queue-based single-intersection simulator (`simulation/entities.py`, `arrivals.py`, `metrics.py`, `intersection_sim.py`) with decoupled `adaptive_decision_interval_sec` (`1.0s`) invariance across tick sizes (`0.25s`/`0.5s`/`2.5s`), exact piecewise waiting-queue area integration, explicit overflow demand/wait tracking, exact `system_time == queued_wait + service` conservation, separate completed vs. horizon-observed & demand-normalized Jain fairness metrics, and `scripts/demo_single_intersection.py`.
-- **Phase 9:** Synchronized 2x2 multi-intersection coordination & network simulation (`simulation/network_topology.py`, `network_arrivals.py`, `network_sim.py`, `control/coordinator.py`) with cumulative history-independent event counters, strengthened exclusive-location & per-link conservation checks, distinct spillback/link-end/blocked-demand & realized green-wave metrics, iteration-order & tick-duration invariance, and `scripts/demo_multi_intersection.py`.
-- **Phase 10:** Flask backend REST API (`/api/v1`) and thread-safe SQLite persistence (`storage/schema.sql`, `database.py`, `migrations.py`, `repositories.py`, `web/session_manager.py`, `validation.py`, `serialization.py`, `routes.py`, `app.py`) supporting asynchronous simulation runs, identical-trace comparisons, JSON/CSV exports, separated telemetry cadence, strict `VIDEO`/`SIMULATION` provenance, `scripts/demo_backend.py`, [docs/database_schema.md](docs/database_schema.md), and [docs/api_reference.md](docs/api_reference.md).
+## 1. Project Overview & Problem Statement
 
-## Windows Setup & Execution (Python 3.10.11, CPU-Only)
+Traditional **fixed-time** traffic signals allocate static green durations in a blind cyclic order regardless of instantaneous lane queue lengths, vehicle sizes (buses/trucks vs. motorcycles/cars), starving side-street approaches, or blocked downstream corridors. Under asymmetric demand or congested downstream road links, fixed timers either waste green capacity on empty approaches or push extra vehicles into full downstream intersections (**gridlock spillback**).
 
-### 1. Create and activate the virtual environment
+**Traffic Streamliner** addresses these limitations from first principles by uniting:
+1. **CPU Computer Vision (`YOLOv8n` + `ByteTrack` + Polygon Lane ROIs):** Vehicle-class-aware PCU density analysis, stop-line discharge counting, role/availability separation (`incoming`, `outgoing`, `monitoring_only`), and an offline causal video-to-virtual-signal demonstration.
+2. **Operating System Scheduling Applied to Intersections:** Cleanly compares **Fixed-Time**, **FCFS**, **Round Robin**, **Priority**, and weighted **Hybrid Adaptive** scheduling with deterministic safety invariants.
+3. **Starvation Prevention & 2×2 Network Coordination:** Exponential waiting-time aging (`(wait / 90s)^1.5`), downstream backpressure gating (`spillback_threshold = 0.80`), and damped `12s` green-wave lookahead inside a synchronized 2×2 network simulator.
+4. **Full-Stack Analytics & Reproducible Benchmarking:** Thread-safe SQLite (`v2`) persistence, asynchronous `HTTP 202` Flask REST API, framework-free responsive SVG + Chart.js dashboard, and multi-seed statistical evaluation (`n = 234` verified benchmark runs).
+
+---
+
+## 2. Core Objectives & Engineering Highlights
+
+- **Strict Provenance Discipline:** Every observation carries `SourceType` (`video` vs. `simulation`) and `MetricPrecision` (`estimated` vs. `measured`). Camera/model failures never silently fall back to synthetic counts, and global track IDs are never summed across lanes.
+- **Safety-Constrained Finite State Machine (`SignalController`):** Enforces symmetric phase conflict matrices, `min_green = 10s`, `max_green = 60s`, mandatory `YELLOW (3s)` → `ALL_RED (2s)` clearances, non-preemptive baseline preservation (`30s` Fixed-Time / `20s` Round Robin), and explicit blocked-phase exclusions.
+- **Tick-Size & Order Invariance:** Simulation outcomes (departures, waiting times, signal switches, exact continuous queue-area integrals) remain identical across `0.25s`, `0.5s`, and `2.5s` tick sizes and across intersection iteration orderings.
+- **Honest Scientific Benchmarking:** Multi-seed runs (`42`, `101`, `2026`) reuse SHA-256-verified arrival traces and compare algorithms using horizon-observed waiting (`observed_all_avg_wait_sec`), completed-vehicle waiting, demand-normalized Jain Fairness, independent `vehicles_exceeding_max_wait` ($\ge 90\text{s}$), and stop-bar spillback—reporting scenarios where Fixed-Time outperforms Hybrid honestly alongside scenarios where Coordinated Hybrid excels.
+
+---
+
+## 3. Architecture & Data Flow
+
+```mermaid
+flowchart LR
+    subgraph Vision ["Offline Computer Vision (VIDEO / ESTIMATED)"]
+        VID["Video / Camera (OpenCV)"] --> YOLO["YOLOv8n CPU + ByteTrack\n(Car, Moto, Bus, Truck)"]
+        YOLO --> ROI["Polygon Lane ROI Analyzer\n(incoming / outgoing / monitoring_only)"]
+        ROI --> DENS["PCU Density & Session Peaks"]
+    end
+
+    subgraph Sim ["Discrete-Event Simulators (SIMULATION / MEASURED)"]
+        TR["Seeded Poisson / Replay Traces\n(SHA-256 Verified)"] --> ENG["Single (I1) & 2x2 Network (I1-I4)\nExact Queue Area & Conservation"]
+    end
+
+    DENS --> SNAP["Standardized IntersectionSnapshot"]
+    ENG --> SNAP
+
+    subgraph Control ["Causal Control Pipeline (No Future Leakage)"]
+        SNAP --> STARV["StarvationMonitor\nmin(1, (oldest_wait / 90)^1.5)"]
+        STARV --> COORD["NetworkCoordinator\nBackpressure + 12s Green-Wave"]
+        COORD --> SCHED["Schedulers\nFixed | FCFS | RR | Priority | Hybrid"]
+        SCHED --> FSM["SignalController FSM\nConflict Matrix, Min/Max Green, Y/AR"]
+    end
+
+    FSM --> API["Flask REST API (/api/v1) + SQLite v2 + Offline Chart.js UI"]
+```
+
+---
+
+## 4. Technology Stack
+
+| Layer | Technologies Used (100% Free & Open Source, CPU-Only) |
+|---|---|
+| **Language & Runtime** | Python `3.10.11` |
+| **Computer Vision** | `ultralytics==8.4.233` (`yolov8n.pt`), `opencv-python==4.11.0.86`, `lapx==0.13.1` (ByteTrack), `torch==2.5.1+cpu`, `torchvision==0.20.1+cpu` |
+| **Scientific & Statistics** | `numpy==1.26.4`, `pandas==2.3.3`, `matplotlib==3.10.9`, `PyYAML==6.0.4` |
+| **Backend & Database** | `Flask==3.1.3`, `Werkzeug==3.1.9`, Python built-in `sqlite3` (`PRAGMA foreign_keys=ON`, WAL mode, v2 migrations) |
+| **Frontend Dashboard** | HTML5, CSS3, Vanilla JS, Inline SVG, locally bundled `Chart.js v4.4.7` (zero CDN / framework dependencies) |
+| **Testing** | `pytest==9.2.0` (`unittest` + Flask test client regression tests) |
+
+---
+
+## 5. Fresh-Clone Installation (Windows PowerShell, Python 3.10.11, CPU-Only)
+
+### 1. Create and Activate Virtual Environment
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
 ```
 
-### 2. Install CPU-only PyTorch first, then project dependencies
-Explicitly install CPU-only `torch` and `torchvision` from the official PyTorch CPU wheel index **before** installing the remaining packages so `ultralytics` does not pull CUDA wheels:
+### 2. Install CPU-Only PyTorch First, Then Project Dependencies
+Install CPU-only `torch` and `torchvision` explicitly **before** `requirements.txt` so `ultralytics` does not pull CUDA GPU packages:
 ```powershell
 pip install torch==2.5.1 torchvision==0.20.1 --index-url https://download.pytorch.org/whl/cpu
 pip install -r requirements.txt --extra-index-url https://download.pytorch.org/whl/cpu
 pip install -e . --no-deps
 ```
-
-To reproduce the exact tested environment snapshot from `requirements-lock.txt`:
+To reproduce the exact tested lockfile environment:
 ```powershell
 pip install torch==2.5.1 torchvision==0.20.1 --index-url https://download.pytorch.org/whl/cpu
 pip install -r requirements-lock.txt --extra-index-url https://download.pytorch.org/whl/cpu
 pip install -e . --no-deps
 ```
 
-### 3. Verify Environment, Run Unit Tests & CLI Demonstrations
+### 3. Verify Installation & Run Complete Test Suite
 ```powershell
-# Verify PyTorch CPU execution, yolov8n.pt loading, inference, and ByteTrack initialization
 .\.venv\Scripts\python.exe scripts\verify_environment.py
-
-# Run complete unit test suite
 .\.venv\Scripts\python.exe -m pytest -v
-
-# Phase 3: Vehicle detection & tracking CLI demo
-.\.venv\Scripts\python.exe scripts\demo_detection.py --source data\samples\car-detection.mp4 --save-frames-dir data\outputs\frames --save-video data\outputs\car-detection-annotated.mp4
-
-# Phase 4: Lane-wise ROI counting & PCU density CLI demo (Chiang Mai intersection clip, CC BY-SA 4.0)
-.\.venv\Scripts\python.exe scripts\demo_lane_density.py --source data\samples\chiang_mai_intersection.ogv --lanes-config configs\lanes_intersection_chiangmai.json --anchor bottom_center --save-frames-dir data\outputs\lane_frames --save-video data\outputs\chiang-mai-lane-density.mp4
-
-# Phase 5: Synthetic scheduling algorithm comparison CLI demo
-.\.venv\Scripts\python.exe scripts\demo_scheduling.py
-
-# Phase 6: Deterministic SignalController FSM + schedulers CLI demo
-.\.venv\Scripts\python.exe scripts\demo_signal_controller.py
-
-# Phase 7: Deterministic StarvationMonitor + Hybrid + SignalController CLI demo
-.\.venv\Scripts\python.exe scripts\demo_starvation.py
-
-# Phase 8: Single-intersection simulation (all 5 schedulers on identical trace, or single scheduler detail)
-.\.venv\Scripts\python.exe scripts\demo_single_intersection.py --scheduler all --scenario congested_north --duration 180 --seed 42
-.\.venv\Scripts\python.exe scripts\demo_single_intersection.py --scheduler hybrid --scenario congested_north --duration 180 --seed 42
-
-# Phase 9: Multi-intersection 2x2 coordination & spillback/green-wave CLI demo
-.\.venv\Scripts\python.exe scripts\demo_multi_intersection.py --scheduler all --scenario spillback --duration 180 --seed 42
-.\.venv\Scripts\python.exe scripts\demo_multi_intersection.py --scheduler hybrid --scenario congested_downstream --duration 180 --seed 42
-
-# Phase 10/11: Initialize config/SQLite (v2)/Flask, start local dashboard & API server, or run backend demonstration
 .\.venv\Scripts\python.exe app.py
-.\.venv\Scripts\python.exe app.py --serve --host 127.0.0.1 --port 5000
-.\.venv\Scripts\python.exe scripts\demo_backend.py
-
-# Phase 12: Multi-seed statistical benchmark & ablation runner (seeds 42, 101, 2026)
-.\.venv\Scripts\python.exe scripts\run_benchmark.py
 ```
 
-Open **`http://127.0.0.1:5000/`** in a modern browser after running `--serve` to access the interactive Phase 11/12 Traffic Control Center dashboard (Overview, Single/2×2 Simulation SVG Stage, Vehicle Detection sample/provenance viewer, Asynchronous Algorithm Comparison + Phase 12 Multi-Seed Benchmark & Ablation viewer, and Run History + JSON/CSV exports).
+---
 
-## Module Guide (Phases 3–12)
-- **`vision/detector.py` & `vision/video_pipeline.py`:** CPU YOLOv8n + ByteTrack, temporal class stabilization, stride-aware timestamps, explicit `TerminationReason` and `used_fallback_fps`, and tracking-ID proxy documentation (`estimated_unique_physical_vehicles` is not summed across lanes).
-- **`vision/lane_roi.py` & `analysis/density.py`:** Lane roles (`incoming`, `outgoing`, `monitoring_only`), optional `queue_polygon` / `queue_max_distance_px`, occlusion-gap-aware stationary duration, PCU weighting (`car=1.0`, `motorcycle=0.5`, `bus=2.5`, `truck=3.0`), raw density (`> 1.0` preserved), rolling chart history (`history_window_size=120`), and independent full-session peak tracking (`SessionLanePeak`).
-- **`scheduling/` (`base.py`, `fixed_time.py`, `fcfs.py`, `round_robin.py`, `priority.py`, `hybrid.py`):** Common `BaseScheduler.select_phase()` interface operating exclusively on `scheduling_eligible` incoming lanes, distinguishing `available`, `confirmed_empty`, `partially_observed`, and `unavailable` phases, supporting `blocked_phases` and Round Robin `round_robin_unknown_policy`, and returning `SchedulingDecision` recommendations.
-- **`control/signal_controller.py` (`SignalController`):** Deterministic simulation-only FSM (`ALL_RED`, `GREEN`, `YELLOW`) with `GreenCommitmentPolicy` (`AUTO`, `NON_PREEMPTIVE`, `EARLY_SWITCH_AFTER_MIN_GREEN`), `SchedulingCadence` (`ON_PHASE_BOUNDARY`, `ADAPTIVE_INTERVAL`), bounded `max_transition_history` with gap-detecting `get_transition_batch_since()`, distinct `recommended`/`initial_committed`/`revised_target`/`actual` green duration audit fields, and conflict matrix invariants. Not connected to physical traffic hardware.
-- **`control/starvation.py` (`StarvationMonitor`):** Evaluates oldest queued vehicle wait on eligible incoming lanes, computes `aging_score = min(1.0, (wait / max_wait_sec) ** aging_exponent)`, distinguishes `MEASURED` vs `ESTIMATED` precision and `wait_basis`, tracks omitted/occluded/resolved states without fabricating missing telemetry, and acts solely as a safe priority intervention trigger (`max_wait_sec=90.0s` is not a mathematical hard guarantee).
-- **`control/coordinator.py` (`NetworkCoordinator`):** Computes downstream occupancy ratios, clamped backpressure penalties (`threshold=0.80`), phase feasibility (`UNBLOCKED`, `PARTIALLY_BLOCKED`, `FULLY_BLOCKED`), and damped 12s green-wave lookahead bonuses prior to scheduling, with independent `spillback_aware` and `green_wave_enabled` toggles. Does not guarantee uninterrupted platoon progression.
-- **`simulation/` (`entities.py`, `arrivals.py`, `metrics.py`, `intersection_sim.py`, `network_topology.py`, `network_arrivals.py`, `network_sim.py`):** Reproducible single- and multi-intersection FIFO queue + link transit simulation with fractional PCU/sec service (`0.60`), global event clock decoupling (`adaptive_decision_interval_sec=1.0`), physical outbound link reservation, deterministic contention resolution, cumulative history-independent event counters, and exact vehicle/time conservation. Uses simplified queueing (not microscopic car-following or turning trajectories).
-- **`storage/` & `web/` (`database.py`, `schema.sql`, `migrations.py`, `repositories.py`, `session_manager.py`, `routes.py`, `validation.py`, `serialization.py`, `app.py`):** Normalized relational SQLite persistence (`PRAGMA foreign_keys = ON`, WAL mode, schema `v2` with transactional idempotent `v1 -> v2` migrations), idempotent batch ingestion, thread-safe simulation lifecycle & async `HTTP 202` comparison runner, sanitized REST error handling, JSON/CSV exports, and localhost server factory (no YOLO downloads required for API startup; add auth/TLS before any non-local deployment). See [docs/database_schema.md](docs/database_schema.md) and [docs/api_reference.md](docs/api_reference.md).
-- **`web/templates/` & `web/static/` (`index.html`, `css/style.css`, `vendor/chart.umd.min.js`, `js/*.js`):** Phase 11 framework-free responsive Traffic Control Center dashboard featuring Overview KPIs, interactive schematic single- and 2×2 multi-intersection SVGs, offline Chart.js analytics, starvation & green-wave panels, verified `VIDEO / ESTIMATED` sample/observation inspection, async comparison & Phase 12 multi-seed benchmark views, and historical audit/export tools. See [docs/frontend_guide.md](docs/frontend_guide.md).
-- **`evaluation/` (`statistics.py`, `runner.py`, `plots.py`) & `scripts/run_benchmark.py`:** Phase 12 reproducible statistical benchmarking suite comparing all 5 schedulers plus starvation and coordination ablations across multiple seeded identical-trace runs (`42`, `101`, `2026`), generating CSV/JSON datasets and Matplotlib charts. See [docs/benchmarking_and_methodology.md](docs/benchmarking_and_methodology.md).
+## 6. Sample Video Acquisition & Attribution
+
+Binary video files and `*.pt` model weights are excluded from Git. Download openly licensed sample clips per [data/samples/ATTRIBUTION.md](data/samples/ATTRIBUTION.md):
+
+| Local Target Path | License | Source & Notes |
+|---|---|---|
+| `data/samples/car-detection.mp4` | CC-BY-4.0 | Intel IoT DevKit sample (`768×432`, `12.50 FPS`, `377` frames) — overhead parking-aisle regression clip |
+| `data/samples/chiang_mai_intersection.ogv` | CC BY-SA 4.0 | Wikimedia Commons Chiang Mai intersection (`1920×1080`, `29.97 FPS`, `434` frames) — perspective signalized intersection paired with [configs/lanes_intersection_chiangmai.json](configs/lanes_intersection_chiangmai.json) |
+
+`yolov8n.pt` downloads automatically on the first Ultralytics CLI run if absent locally (the web dashboard itself does **not** load YOLO at startup).
+
+---
+
+## 7. Quick-Start CLI & Dashboard Commands
+
+```powershell
+# Start interactive Flask + SQLite + Chart.js dashboard (open http://127.0.0.1:5000/)
+.\.venv\Scripts\python.exe app.py --serve --host 127.0.0.1 --port 5000
+
+# Phase 3: Vehicle detection & ByteTrack tracking demo
+.\.venv\Scripts\python.exe scripts\demo_detection.py --source data\samples\car-detection.mp4 --save-frames-dir data\outputs\frames --save-video data\outputs\car-detection-annotated.mp4
+
+# Phase 4: Lane-wise ROI PCU density & dashboard observation JSON export
+.\.venv\Scripts\python.exe scripts\demo_lane_density.py --source data\samples\chiang_mai_intersection.ogv --lanes-config configs\lanes_intersection_chiangmai.json --anchor bottom_center --save-frames-dir data\outputs\lane_frames --save-video data\outputs\chiang-mai-lane-density.mp4 --export-observations-json data\outputs\chiangmai_observations.json
+
+# Phase 13: Offline end-to-end video -> ByteTrack -> ROI -> Density -> Starvation -> Hybrid -> Virtual FSM demo
+.\.venv\Scripts\python.exe scripts\demo_end_to_end_video.py --source data\samples\chiang_mai_intersection.ogv --lanes-config configs\lanes_intersection_chiangmai.json --scheduler hybrid --decision-interval 2.0 --export-json data\outputs\end_to_end_video_demo.json --save-frames-dir data\outputs\e2e_frames
+
+# Phases 5-7: Synthetic unit subsystem CLI demos
+.\.venv\Scripts\python.exe scripts\demo_scheduling.py
+.\.venv\Scripts\python.exe scripts\demo_signal_controller.py
+.\.venv\Scripts\python.exe scripts\demo_starvation.py
+
+# Phases 8-9: Identical-trace single-intersection & 2x2 coordinated network simulations
+.\.venv\Scripts\python.exe scripts\demo_single_intersection.py --scheduler all --scenario congested_north --duration 180 --seed 42
+.\.venv\Scripts\python.exe scripts\demo_multi_intersection.py --scheduler all --scenario spillback --duration 180 --seed 42
+
+# Phase 10: Backend API + SQLite persistence round-trip demo
+.\.venv\Scripts\python.exe scripts\demo_backend.py
+
+# Phases 12-13: Multi-seed statistical benchmark & ablation runner (seeds 42, 101, 2026 -> 234 runs)
+.\.venv\Scripts\python.exe scripts\run_benchmark.py --config configs\benchmark_config.yaml --output-dir data\benchmarks\phase13_extended
+```
+
+---
+
+## 8. Dashboard & Offline Pipeline Previews
+
+### Interactive Single-Intersection & 2×2 Network Control Center
+| Single-Intersection SVG Stage | 2×2 Coordinated Network Stage |
+|---|---|
+| ![Single Intersection Dashboard](docs/images/dashboard_simulation_single.png) | ![2x2 Network Dashboard](docs/images/dashboard_simulation_network.png) |
+
+### Multi-Seed Benchmark Analytics & Offline Video Detection Pipeline
+| Phase 12 Benchmark & Ablation Viewer | Offline Video Detection + Virtual Signal HUD (Chiang Mai, CC BY-SA 4.0) |
+|---|---|
+| ![Multi-Seed Benchmark View](docs/images/dashboard_benchmark_comparison.png) | ![Offline End-to-End Video HUD](docs/images/sample_chiangmai_e2e_hud.png) |
+
+---
+
+## 9. Scheduling & Control Overview
+
+- **Fixed-Time (`30.0s`):** Deterministic cyclic phase service (`ON_PHASE_BOUNDARY`, non-preemptive).
+- **Round Robin (`20.0s`):** Cyclic phase rotation skipping confirmed-empty phases (`unknown_policy` configurable).
+- **FCFS:** Selects earliest waiting queued vehicle (`oldest_queued_arrival_sec`, explicit `is not None` preserving `0.0s`).
+- **Priority:** Selects highest `queued_pcu` / normalized density phase; fast on heavy arteries, but starves low-volume approaches.
+- **Hybrid Adaptive:** Combines normalized density (`0.35`), queued PCU (`0.25`), starvation aging (`0.25`, `min(1, (W / 90)^1.5)`), minus downstream backpressure (`-0.25`), plus damped 12s green-wave lookahead (`+0.15`), constrained by `[10s, 60s]` green limits and `3s` yellow / `2s` all-red intervals.
+
+---
+
+## 10. Verified Benchmark Summary (`234` Runs, Seeds `[42, 101, 2026]`, `180s`)
+
+Full tabular results and plots are documented in [docs/performance_report.md](docs/performance_report.md) and [docs/benchmarking_and_methodology.md](docs/benchmarking_and_methodology.md), backed by [data/benchmarks/phase12/](data/benchmarks/phase12/) (verified baseline) and [data/benchmarks/phase13_extended/](data/benchmarks/phase13_extended/).
+
+| Domain & Scenario | Fixed-Time Obs. Wait | Hybrid Obs. Wait | Hybrid % vs Fix | Hybrid Fairness |Key Trade-Off / Observation |
+|---|---:|---:|---:|---:|---|
+| **Single `balanced`** | 52.77 ± 5.40s | 52.96 ± 3.51s | -0.3% | **0.969** | Round Robin leads wait (`51.50s`, `+2.4%`); Hybrid leads equity (`0.969` vs `0.953`). |
+| **Single `low_density_starvation`** | **55.86 ± 4.34s** | 60.05 ± 6.21s | -7.5% | **0.910** | Priority achieves highest throughput (`21.67 vpm`) by starving `W` (`NormFair = 0.701`); disabling starvation on Hybrid drops equity to `0.695` (`31.3` vehicles $\ge 90\text{s}$ despite `starv_ev=0`). |
+| **Single `oversaturated`** | **65.63 ± 5.25s** | 69.84 ± 4.37s | -6.4% | **0.984** | **Hybrid worse on wait/TP:** longer non-preemptive greens (`30s`) lose less clearance time (`3s+2s=5s`) under uniform saturation. |
+| **2×2 `congested_downstream`** | 58.32 ± 1.91s | **57.47 ± 1.38s** | **+1.4%** | **0.958** | Hybrid lowers wait (`57.47s` vs `58.32s`) & vehicles $\ge 90\text{s}$ (`73.3` vs `89.7`) with `0.0 mv·s` spillback. |
+| **2×2 `spillback`** | 63.89 ± 2.59s | **61.45 ± 2.12s** | **+3.8%** | **0.959** | Hybrid raises exit throughput from `23.89` to **`28.89 vpm`** (`+20.9%`) and eliminates stop-bar spillback (`0.0` vs `52.0 mv·s` Priority / `40.3 mv·s` uncoordinated Hybrid). |
+| **2×2 `starvation`** | 59.17 ± 1.60s | 56.26 ± 2.51s | **+4.9%** | **0.926** | Round Robin achieves `54.61s` (`+7.7%`); Hybrid cuts wait `+4.9%`, lifts fairness, & keeps spillback at `0.0 mv·s`. |
+| **2×2 `oversaturated`** | **70.53 ± 1.30s** | 76.57 ± 1.85s | -8.6% | **0.932** | Fixed-Time (`64.67 vpm`) and Round Robin (`61.67 vpm`) beat Hybrid (`46.33 vpm`) due to clearance overhead under uniform overload. |
+
+---
+
+## 11. Known Limitations & Future Enhancements
+
+- **Microscopic Fidelity:** Simulators use FIFO PCU queues (`0.60 PCU/s`) and link-transit delays without microscopic car-following, lane changing, pedestrian phases, or protected left-turn sub-phases (`2_phase` is an idealized opposing-straight abstraction).
+- **CV Depth & Night/Weather Calibration:** Pixel-speed stationarity depends on camera homography/ROI calibration (`configs/lanes_intersection_chiangmai.json`); obscured legs (`WEST_SIDE`) are flagged `observation_available = false` rather than inferred. CPU YOLOv8n runs near ~1 FPS on high-resolution footage without GPU acceleration.
+- **Statistical Power (`n = 3` seeds):** Student-$t$ intervals ($df = 2$) are wide and exploratory.
+- **Future Work:** Multi-camera homography calibration, GPU/ONNX inference acceleration, protected turning movements, `10+`-seed overnight campaign evaluations, and production auth/TLS hardening before any non-localhost deployment.
+
+---
+
+## 12. Repository Structure & Further Documentation
+
+```text
+traffic-streamliner/
+├── app.py                              # Unified CLI init & Flask server entry point
+├── configs/                            # YAML configs, ROI JSONs, 2x2 topology, benchmark config
+├── data/
+│   ├── benchmarks/phase12/             # Preserved 234-run baseline CSV/JSON & PNG plots
+│   ├── benchmarks/phase13_extended/    # Extended Phase 13 runs (vehicles_exceeding_max_wait + provenance)
+│   └── samples/ATTRIBUTION.md          # Sample clip download URLs & CC licenses
+├── docs/
+│   ├── architecture.md                 # System design & safety invariants
+│   ├── api_reference.md                # REST /api/v1 specification
+│   ├── benchmarking_and_methodology.md # Formulas, trace parity, & statistical tests
+│   ├── database_schema.md              # SQLite v2 relational schema & migrations
+│   ├── frontend_guide.md               # Zero-framework HTML/CSS/SVG/Chart.js architecture
+│   ├── interview_guide.md              # Technical workflow & Q&A preparation guide
+│   ├── performance_report.md           # Full 234-run quantitative & ablation tables
+│   ├── user_guide.md                   # Installation, UI usage & CLI walkthrough
+│   └── images/                         # Tracked lightweight dashboard & offline video previews
+├── scripts/                            # CLI demos (detection, ROI, end-to-end, sim, benchmark)
+├── src/traffic_streamliner/            # Core library packages
+│   ├── core/                           # Domain models & fairness helpers
+│   ├── vision/                         # YOLOv8/ByteTrack, Lane ROI, causal VideoSignalBridge
+│   ├── analysis/                       # PCU density, congestion bands, full-session peaks
+│   ├── control/                        # SignalController FSM, StarvationMonitor, NetworkCoordinator
+│   ├── scheduling/                     # Fixed-Time, FCFS, Round Robin, Priority, Hybrid
+│   ├── simulation/                     # Single-intersection & synchronized 2x2 network simulators
+│   ├── storage/                        # SQLite WAL DB, v2 migrations, transactional repositories
+│   ├── web/                            # Flask routes, SessionManager, static UI & templates
+│   └── evaluation/                     # BenchmarkRunner, Student-t statistics, Matplotlib plots
+└── tests/                              # Unit & integration regression suite
+```
+
+---
+
+## 13. Licensing Notice (Pending Maintainer Approval)
+
+No repository license file (`LICENSE`) has been committed yet; **maintainer approval is required before selecting a license and pushing to GitHub.** Note key upstream licensing obligations:
+- **Project Source Dependencies:** Flask / Werkzeug / Jinja2 / NumPy / Pandas / Matplotlib (BSD-3-Clause), PyYAML (MIT), Chart.js (MIT, bundled with `CHARTJS_LICENSE.md`), PyTorch (BSD-3-Clause), OpenCV (Apache 2.0).
+- **Important Ultralytics & Weight License Consideration:** `ultralytics` (`YOLOv8`) is distributed under **AGPL-3.0** unless an Ultralytics commercial enterprise license is obtained. If this repository is published publicly with active `ultralytics` integration, select an AGPL-3.0-compatible open-source license (such as **AGPL-3.0 / GPL-3.0**) OR isolate YOLO dependencies behind an optional plugin boundary before choosing a permissive license like MIT or Apache-2.0.
+- **Sample Media Attributions:** `car-detection.mp4` (`CC-BY-4.0`) and `chiang_mai_intersection.ogv` (`CC BY-SA 4.0`, shown in [docs/images/sample_chiangmai_e2e_hud.png](docs/images/sample_chiangmai_e2e_hud.png)) require attribution retention (and ShareAlike compliance for derivative media derived from the Chiang Mai clip).

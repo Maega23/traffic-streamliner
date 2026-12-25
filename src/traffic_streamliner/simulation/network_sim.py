@@ -409,6 +409,7 @@ class NetworkSimulationMetrics:
     realized_green_wave_immediate_service_count: int
     intersections: Dict[str, NetworkIntersectionMetrics]
     conservation_verified: bool
+    vehicles_exceeding_max_wait: int = 0
     source_type: SourceType = SourceType.SIMULATION
     metric_precision: MetricPrecision = MetricPrecision.MEASURED
 
@@ -1761,6 +1762,11 @@ class MultiIntersectionSimulator:
         unf_waits = [v.total_network_wait_sec for v in unf]
         all_waits = [v.total_network_wait_sec for v in all_v]
         all_link_end = [v.link_end_wait_sec for v in all_v]
+        exceeding_max_wait = sum(
+            1
+            for w in all_waits
+            if float(w) + 1e-9 >= float(self._config.starvation.max_wait_sec)
+        )
 
         return NetworkSimulationMetrics(
             network_name=self._topology.network_name,
@@ -1820,4 +1826,5 @@ class MultiIntersectionSimulator:
             realized_green_wave_immediate_service_count=total_realized_gw_imm,
             intersections=intersection_metrics,
             conservation_verified=True,
+            vehicles_exceeding_max_wait=exceeding_max_wait,
         )

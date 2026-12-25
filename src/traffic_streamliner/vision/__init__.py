@@ -25,8 +25,15 @@ from traffic_streamliner.vision.video_pipeline import (
     VideoPipelineSummary,
     VideoSourceError,
 )
+from traffic_streamliner.vision.video_signal_bridge import (
+    DEPLOYMENT_DISCLAIMER,
+    VideoSignalBridge,
+    VideoSignalStep,
+    annotate_virtual_signal_hud,
+)
 
 __all__ = [
+    "DEPLOYMENT_DISCLAIMER",
     "DetectionFrameResult",
     "InferenceError",
     "LaneAnalyzer",
@@ -41,9 +48,12 @@ __all__ = [
     "VehicleDetector",
     "VideoPipeline",
     "VideoPipelineSummary",
+    "VideoSignalBridge",
+    "VideoSignalStep",
     "VideoSourceError",
     "VisionError",
     "annotate_detections",
     "annotate_lane_analysis",
+    "annotate_virtual_signal_hud",
     "load_lane_roi_config",
 ]
